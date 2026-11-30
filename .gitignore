@@ -21,3 +21,6 @@ __pycache__/
 .Rhistory
 .vscode/
 /CLAUDE.md
+
+# Local tool-comparison outputs (large .h5ad files)
+validation/benchmarks/

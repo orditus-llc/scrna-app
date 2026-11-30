@@ -1,11 +1,11 @@
 # Build:  docker build -t scrna-app .
 # Run:    docker run -d --name scrna-app --restart unless-stopped \
-#           -p 8000:8000 --memory 12g --cpus 4 scrna-app
-# Open:   http://<server-ip>:8000
+#           -p 8002:8000 --memory 12g --cpus 4 scrna-app
+# Open:   http://<server-ip>:8002
 # Update: git pull && docker build -t scrna-app . && docker rm -f scrna-app && (run command above)
 # Logs:   docker logs -f scrna-app
 # ponytail: caps keep heavy runs from starving the public apps on the same server (8 cores, no swap).
-# ponytail: PUBLIC on port 8000 with no login and plain http, accepted for internal testing.
+# ponytail: PUBLIC on port 8002 with no login and plain http, accepted for internal testing.
 #   Anyone who finds the port can use it and upload data. Before real or unpublished data,
 #   put it behind the nginx container with basic auth + HTTPS, or restrict the port to known IPs.
 

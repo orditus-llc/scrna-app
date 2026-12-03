@@ -16,12 +16,13 @@ export interface Step {
   prerequisite_text: string | null; // why, when it's the species/tissue confirmation rather than a run
   locked: boolean; // can't be opened yet: data not loaded, or its species/tissue not confirmed
   waiting: string | null; // what the step waits for (shown instead of its status), e.g. the confirmation
+  skipped: boolean; // Quality Control with normalized values: run automatically, nothing filtered
 }
 
 /** Data Overview's samples (app/payloads.py, samples_payload): the loaded samples (empty for one
  * dataset), whether they came from several files, and for one file which columns could name samples. */
 export interface SamplesInfo {
-  list: { name: string; condition: string | null; n_cells: number; file: string | null }[];
+  list: { name: string; condition: string | null; donor?: string | null; batch?: string | null; n_cells: number; file: string | null }[];
   from_files: boolean;
   sample_column: string | null;
   condition_column: string | null;
@@ -51,6 +52,47 @@ export interface MetadataInfo {
   // species -> Census tissues (most cells first); empty when Census's tissue list isn't saved
   census_tissues: Record<string, CensusTissue[]>;
   census_version: string;
+  values: ValuesInfo | null; // "What's in the file?" (null until data is loaded)
+  table: TableInfo | SamplesTableInfo | null; // text tables only: whether genes are in the rows or the columns
+}
+
+/** Several samples: one entry per sample whose file is a table (asked per file). */
+export interface SamplesTableInfo {
+  by_sample: (TableInfo & { sample: string })[];
+}
+
+/** How a text table was read (app/payloads.py, table_payload). */
+export interface TableInfo {
+  detected: "rows" | "columns" | null; // what the names show; null = the user must say
+  reason: string; // why, in words
+  current: "rows" | "columns"; // the layout in use
+  confirmed: "rows" | "columns" | null; // the user's answer, once given
+  annotation_columns: string[]; // text columns kept as annotations
+}
+
+/** One matrix in the loaded file and what its values look like (app/payloads.py, values_payload). */
+export interface ValueSource {
+  where: string; // "X" (main matrix), "raw" (the file's raw part) or "layer:<name>"
+  label: string; // "Main matrix", 'Layer "counts"'
+  kind: string;
+  n_genes: number;
+  detail: string; // what the numbers show, in words
+  usable: boolean; // false for scaled values
+  gives_raw_counts: boolean;
+  logged: boolean | null; // whether these values are logged, when the numbers tell
+}
+
+export type ValuesAnswer = "raw" | "normalized";
+
+/** "What's in the file?": every matrix found, the suggestion and the current answer. */
+export interface ValuesInfo {
+  sources: ValueSource[];
+  suggested: string;
+  suggested_values: ValuesAnswer;
+  current: { values: ValuesAnswer; where: string; logged: boolean | null } | null;
+  text: string | null; // "Raw counts", "Normalized values (log-transformed)"
+  notes: string[];
+  kind_by_sample: Record<string, string>; // several samples: each sample's kind, in words
 }
 
 export interface CensusTissue {
@@ -94,6 +136,7 @@ export interface FilterSettings {
   max_pct_counts_mt: number | null; // null = no limit
   // Several samples: each sample's own cell limits (then the three above aren't used for cells).
   sample_limits?: SampleLimitSettings[];
+  left_out_samples?: string[]; // several samples: samples left out entirely (all their cells removed first)
 }
 
 export interface SampleLimitSettings {
@@ -145,7 +188,26 @@ export interface MitoCheck {
   examples: string[];
 }
 
+/** Quality Control for normalized values (app/payloads.py, normalized_qc_payload): genes per cell only. */
+export interface NormalizedQcPayload {
+  normalized: true;
+  values_text: string;
+  metrics_done: boolean;
+  filter_status: "done" | "needs_rerun" | "not_run";
+  can_run: boolean;
+  genes: {
+    n_genes: number[]; // per cell
+    sample: number[] | null; // each cell's sample (position in samples), null for one dataset
+    samples: string[];
+    median: number;
+    median_by_sample: Record<string, number>;
+    n_cells: number;
+    n_genes_total: number;
+  } | null;
+}
+
 export interface QcPayload {
+  normalized?: undefined;
   settings: QcSettings;
   metrics_done: boolean;
   filter_status: "done" | "needs_rerun" | "not_run";
@@ -188,6 +250,7 @@ export interface FilterRow {
   removed: number | null; // null when the filter is switched off
   suggested_removed: number | null;
   differs: boolean;
+  samples?: string[]; // the "Sample left out" row: which samples
 }
 
 /** What the filter boxes send to the server (strings while typing; "" = empty box). */
@@ -200,6 +263,7 @@ export interface FilterBoxes {
   max_mt_off: boolean;
   per_sample?: boolean; // several samples: each sample's own limits (`samples`)
   samples?: SampleLimitBoxes[];
+  left_out?: string[]; // several samples: samples to leave out
 }
 
 /** One sample's cell limits as typed ("" = empty box). */
@@ -219,6 +283,7 @@ export interface WorkflowPayload {
     n_cells: number | null;
     n_genes: number | null;
     fingerprint: string | null;
+    values_text: string | null; // the values analyzed, in words ("Raw counts"); null until answered
     file_format: string | null; // e.g. "10x Genomics (.h5)"
     notes: string[]; // things to know about the file (e.g. genes named by Ensembl IDs)
     mito_matches: { prefix: string; species: string; n_genes: number; examples: string[] }[]; // most first
@@ -290,6 +355,7 @@ export interface PreprocessPayload {
   settings: { current: PreprocessSettings; reference: PreprocessSettings };
   fixed: { hvg_flavor: string; regress_keys: string[] };
   n_samples: number; // 0 for a single dataset
+  normalized: { logged: boolean; text: string } | null; // normalized input: no normalization or regression settings
   will_clear: string[]; // later steps that re-running would clear
   results: {
     n_hvg: number;
@@ -366,11 +432,13 @@ export interface ReductionPayload {
     total_variance_ratio: number;
     n_pcs_used: number;
     elbow_pc: number; // where the variance curve bends (guidance only, never applied)
+    // "Top genes per PC": the genes with the largest weights at each end of the first PCs.
+    top_genes: { pc: number; positive: { gene: string; weight: number }[]; negative: { gene: string; weight: number }[] }[];
     umap: { x: (number | null)[]; y: (number | null)[] };
     cells: {
       barcode: string[];
       n_genes: number[];
-      total_counts: (number | null)[];
+      total_counts: (number | null)[] | null; // null for normalized input (not measured)
       pct_mt: (number | null)[] | null; // null when mitochondrial QC is unavailable
     };
   } | null;
@@ -402,7 +470,7 @@ export interface ClusterPayload {
     mixing: ClusterMixing | null; // several samples: how well each cluster's samples mix
     labels: string[]; // cluster of each cell, same order as umap and cells
     umap: { x: (number | null)[]; y: (number | null)[] };
-    cells: { barcode: string[]; n_genes: number[]; total_counts: (number | null)[]; pct_mt: (number | null)[] | null };
+    cells: { barcode: string[]; n_genes: number[]; total_counts: (number | null)[] | null; pct_mt: (number | null)[] | null };
   } | null;
 }
 
@@ -460,6 +528,10 @@ export interface AnnotationSettings {
   species: string | null; // "human" | "mouse"; null = not chosen yet
   census_tissue: string | null;
   celltypist_model: string | null; // e.g. "Immune_All_Low.pkl"; null = not used
+  literature: string[]; // literature marker lists merged with Census ("cellguide", "cellmarker"); [] = Census only
+  clean_literature: boolean; // ribosomal and mitochondrial genes left out of the literature lists
+  literature_genes_only: boolean; // where Census has a table, the literature adds genes, not cell types
+  shared_type_on_tie: boolean; // a tie between related cell types -> the type they share
   top_n_genes: number;
   max_adj_p: number;
   min_overlap: number;
@@ -468,13 +540,50 @@ export interface AnnotationSettings {
 
 export interface AnnotationBoxes {
   celltypist_model: string; // "" = none
+  literature: string; // "cellguide,cellmarker"; "" = Census only
+  clean_literature: boolean;
+  literature_genes_only: boolean;
+  shared_type_on_tie: boolean;
   top_n_genes: string;
   max_adj_p: string;
   min_overlap: string;
   ambiguity_fold: string;
 }
 
-export type AnnotationStatus = "confident" | "too_few_markers" | "not_significant" | "ambiguous" | "no_reference";
+/** One gene in "Compare the candidates": how it looks in the cluster. */
+export interface CompareGene {
+  gene: string;
+  frac_in_cluster: number; // share of the cluster's cells with the gene detected
+  frac_in_rest: number;
+  log_fold_change: number | null;
+  rank: number | null; // the gene's rank among the cluster's marker genes
+  in_top: boolean; // among the cluster's top marker genes (the list the marker check tests)
+  shared?: boolean; // another candidate lists it too
+  listed_by?: string[]; // the cluster's own top genes: candidates that list it
+}
+
+export interface CompareCandidate {
+  name: string; // as the check names it
+  term: string | null;
+  cell_type: string | null; // the Cell Ontology name
+  source: string; // "marker check", "marker check runner-up", "CellTypist", …
+  via: string; // the broader type whose published list is used ("" = its own)
+  genes: CompareGene[];
+  n_in_top: number;
+  n_shown: number;
+  n_not_in_data: number;
+}
+
+export interface CompareCluster {
+  cluster: string;
+  candidates: CompareCandidate[];
+  top_genes: CompareGene[];
+  top_n: number;
+  favored: string | null; // the candidate the genes favor, or null
+  favored_over: string[];
+}
+
+export type AnnotationStatus = "confident" | "shared_type" | "too_few_markers" | "not_significant" | "ambiguous" | "no_reference";
 
 export interface ClusterPrediction {
   cluster: string;
@@ -482,6 +591,7 @@ export interface ClusterPrediction {
   predicted_label: string;
   status: AnnotationStatus;
   reasons: string; // every check that failed, e.g. "not_significant, ambiguous"
+  tied_with: string | null; // status "shared_type": the tied cell types whose shared broader type was named
   best_candidate: string | null; // null when there's no reference ("no_reference")
   overlap: number; // the best candidate's markers among the cluster's top marker genes
   n_markers: number; // the best candidate's markers among the genes tested
@@ -597,6 +707,8 @@ export interface AnnotationPayload {
     has_markers: boolean;
   };
   census: { tissue: string | null; release: string; has_table: boolean; available: boolean };
+  // Literature marker lists that can be merged with Census, and whether each is downloaded.
+  literature: { key: string; name: string; available: boolean; detail: string; citation: string }[];
   celltypist: {
     // Suggested first, then other healthy-tissue models, then disease studies (`group` names each part).
     choices: { model: string; group: string; details: string | null; version: string | null; downloaded: boolean }[];
@@ -612,7 +724,19 @@ export interface AnnotationPayload {
   results: {
     settings: AnnotationSettings;
     // The marker check's reference (CELLxGENE Census), or null when there's none for this tissue yet.
-    database: { name: string; version: string; tissue: string | null; citation: string | null } | null;
+    database: {
+      name: string;
+      version: string;
+      tissue: string | null;
+      citation: string | null;
+      sources: string[]; // the sources merged ("CELLxGENE Census", "CellGuide canonical markers", …)
+      literature_only: boolean; // no Census table for this tissue: literature lists only
+      added_from_literature: string[]; // cell types tested because a literature list names them for this tissue
+    } | null;
+    // Compare the candidates (evidence only), for clusters the checks don't settle: cluster -> comparison.
+    compare: Record<string, CompareCluster>;
+    // Best candidates: gene (as in the data) -> its sources and the broader type a borrowed list came from.
+    gene_sources: Record<string, Record<string, { sources: string[]; via: string }>>;
     no_reference: boolean;
     celltypist: CellTypistResult | null; // null when no model was chosen
     n_cell_types_tested: number;
@@ -637,7 +761,7 @@ export interface AnnotationPayload {
     cell_cluster: string[]; // per cell, same order as umap and cells
     cell_label: string[];
     umap: { x: (number | null)[]; y: (number | null)[] };
-    cells: { barcode: string[]; n_genes: number[]; total_counts: (number | null)[]; pct_mt: (number | null)[] | null };
+    cells: { barcode: string[]; n_genes: number[]; total_counts: (number | null)[] | null; pct_mt: (number | null)[] | null };
   } | null;
 }
 
@@ -667,7 +791,7 @@ export interface ExplorePayload {
     clusters: { cluster: string; n_cells: number }[];
     cell_cluster: string[]; // per cell, same order as umap and cells
     umap: { x: (number | null)[]; y: (number | null)[] };
-    cells: { barcode: string[]; n_genes: number[]; total_counts: (number | null)[]; pct_mt: (number | null)[] | null };
+    cells: { barcode: string[]; n_genes: number[]; total_counts: (number | null)[] | null; pct_mt: (number | null)[] | null };
     genes: string[]; // every gene, alphabetical (for the search)
     top_markers: Record<string, string[]> | null; // cluster -> top genes (null if markers aren't up to date)
     predictions: {
@@ -702,6 +826,7 @@ export interface ExportInfo {
   reviewed: boolean; // the analyst's reviewed labels are included
   h5ad_name: string;
   report_name: string;
+  contents: { part: string; name: string; what: string }[]; // "What's in the file", part by part
 }
 
 
@@ -719,6 +844,7 @@ export interface ConditionSettings {
   test: string | null; // the condition compared with it
   group_by: string; // "leiden", "cell_type_predicted" or "cell_type_reviewed"
   paired_by: string | null; // the column naming the subject (e.g. donor), or null
+  adjust_for: string | null; // a per-sample column (e.g. batch) in both tests' model, or null
   min_cells: number;
   min_gene_counts: number;
   max_adj_p: number;
@@ -758,9 +884,11 @@ export interface GeneChange {
 }
 
 export interface ConditionsPayload extends ConditionsAvailability {
+  genes_text: string | null; // normalized input: why the gene test is off (null for raw counts)
   options: {
     conditions: { name: string; n_samples: number }[];
     pairing: string[]; // columns that can pair samples (first = suggested)
+    adjust: string[]; // columns with one value per sample that can be adjusted for (e.g. batch)
     groupings: { value: string; label: string; groups: { group: string; n_cells: number }[] }[];
     min_samples: number;
   } | null;
@@ -774,7 +902,8 @@ export interface ConditionsPayload extends ConditionsAvailability {
       reference: string;
       test: string;
       paired_by: string | null;
-      samples: { sample: string; condition: string; pair?: string; side: "reference" | "test" }[];
+      adjust_for: string | null;
+      samples: { sample: string; condition: string; pair?: string; covariate?: string; side: "reference" | "test" }[];
       excluded: string[];
     };
     composition: CompositionRow[];

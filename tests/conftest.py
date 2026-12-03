@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RAW_DATA = PROJECT_ROOT / "data" / "pbmc3k.h5ad"
 MOUSE_10X = PROJECT_ROOT / "data" / "neuron_1k_v3_filtered_feature_bc_matrix.h5"
 KANG = PROJECT_ROOT / "data" / "kang_2018.h5ad"
+PROCESSED = PROJECT_ROOT / "data" / "pbmc3k_processed.h5ad"
 EXPECTED_DIR = PROJECT_ROOT / "validation" / "expected"
 
 REGENERATE_HINT = (
@@ -56,6 +57,15 @@ def kang_path() -> Path:
     if not KANG.is_file():
         pytest.fail(f"Missing test data: {KANG}. Run scripts/download_kang_data.py.")
     return KANG
+
+
+@pytest.fixture(scope="session")
+def processed_path() -> Path:
+    """A file of already-processed values (Scanpy's processed PBMC3k: scaled main matrix,
+    log-transformed counts in its raw part). Used only to check how values are recognized."""
+    if not PROCESSED.is_file():
+        pytest.fail(f"Missing test data: {PROCESSED}. Run scripts/download_processed_test_data.py.")
+    return PROCESSED
 
 
 @pytest.fixture(scope="session")

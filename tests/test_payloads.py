@@ -53,7 +53,7 @@ def test_fresh_run(raw_data_path):
     assert payload["run_log"] == [] and payload["notice"] is None
     assert payload["dataset"] == {"file": raw_data_path.name, "label": raw_data_path.name, "n_cells": None,
                                   "n_genes": None, "fingerprint": None, "file_format": None, "notes": [],
-                                  "mito_matches": [], "metadata": None, "samples": None}
+                                  "mito_matches": [], "metadata": None, "samples": None, "values_text": None}
 
 
 def test_settings_record_comes_from_the_settings(raw_data_path):
@@ -83,7 +83,8 @@ def test_after_load(raw_data_path, reference_summary):
                                   "n_genes": n_genes, "fingerprint": fingerprint,
                                   "file_format": "AnnData (.h5ad)", "notes": [],
                                   "mito_matches": payload["dataset"]["mito_matches"],
-                                  "metadata": payload["dataset"]["metadata"], "samples": payload["dataset"]["samples"]}
+                                  "metadata": payload["dataset"]["metadata"], "samples": payload["dataset"]["samples"],
+                                  "values_text": "Raw counts"}
     # A single file: no samples, and (PBMC3k has no text columns) nothing to choose a sample column from.
     assert payload["dataset"]["samples"]["list"] == [] and payload["dataset"]["samples"]["from_files"] is False
     meta = payload["dataset"]["metadata"]
@@ -164,10 +165,10 @@ def test_load_confirmation_uses_the_loaded_numbers(raw_data_path, reference_summ
     run.load()
     n_cells, n_genes = reference_summary["raw_shape"]
     assert step(payloads.workflow_payload(run), "data_overview")["confirmation"] == (
-        f"Data loaded: {n_cells:,} cells × {n_genes:,} genes of raw counts. Ready for Quality Control.")
+        f"Data loaded: {n_cells:,} cells × {n_genes:,} genes, raw counts. Ready for Quality Control.")
     with_metadata = AnalysisRun(raw_data_path, REFERENCE_PRESET, metadata={"species": "human", "tissue": "blood"})
     with_metadata.load()
-    assert "genes of raw counts (Human · Blood)." in step(payloads.workflow_payload(with_metadata), "data_overview")["confirmation"]
+    assert "genes, raw counts (Human · Blood)." in step(payloads.workflow_payload(with_metadata), "data_overview")["confirmation"]
 
 
 def test_prerequisite_names_the_step_that_comes_first(raw_data_path):
@@ -557,7 +558,7 @@ def test_annotation_page_shows_the_evidence(full_run, reference_results):
     assert payload["census"] == {"tissue": "Blood", "release": "2025-11-08", "has_table": True, "available": True}
     assert payload["metadata"] == {"species": "Human", "tissue": "Blood", "confirmed_by": None, "has_markers": True}
     r = payload["results"]
-    assert r["database"]["name"] == "CELLxGENE Census" and r["database"]["tissue"] == "Blood"
+    assert r["database"]["sources"][:2] == ["CELLxGENE Census", "CellGuide canonical markers"] and r["database"]["tissue"] == "Blood"
     assert r["no_reference"] is False
     assert not {"references", "first_reference", "answers", "candidates_by_reference"} & set(r)
     assert r["cells"]["barcode"] == reference_results.obs_names.tolist()
@@ -570,7 +571,8 @@ def test_annotation_page_shows_the_evidence(full_run, reference_results):
         assert [c["adj_p"] for c in candidates] == sorted(c["adj_p"] for c in candidates)
         assert all(c["adj_p"] > 0 for c in candidates)  # tiny p-values aren't rounded to 0
         assert candidates[0]["cell_type"] == clusters[cluster]["best_candidate"]  # best first
-        assert clusters[cluster]["predicted_label"] in (clusters[cluster]["best_candidate"], "Unresolved")
+        assert (clusters[cluster]["predicted_label"] in (clusters[cluster]["best_candidate"], "Unresolved")
+                or clusters[cluster]["status"] == "shared_type")  # a tie named by the type its candidates share
     # The dot plot shows matching markers of each cluster's best candidate.
     matching = {g for c in r["clusters"] for g in (c["matching_markers"] or "").split(", ") if g}
     assert {g["gene"] for g in r["dotplot"]["genes"]} <= matching
@@ -615,6 +617,7 @@ def test_a_tissue_without_a_census_reference_is_shown_on_the_page(raw_data_path,
     """No Census table for the tissue: the page says the marker check won't run, before and after."""
     from scrna_analysis.pipeline import AnalysisRun
     run = AnalysisRun(raw_data_path, REFERENCE_PRESET, census_dir=tmp_path)  # no tables in this folder
+    run.cellguide_dir = run.cellmarker_dir = tmp_path  # and no literature lists: no reference at all
     assert payloads.annotation_payload(run)["census"]["has_table"] is False
     for stage in payloads.remaining_stages(run):
         payloads.run_stage(run, stage)
@@ -903,7 +906,7 @@ def test_later_steps_are_locked_until_species_and_tissue_are_confirmed(mouse_10x
     run.load()
     payload = payloads.workflow_payload(run)
     overview = step(payload, "data_overview")
-    assert overview["status"] == "not_run" and overview["waiting"] == "Confirm species and tissue"
+    assert overview["status"] == "not_run" and overview["waiting"] == "Confirm your data"
     for s in payload["steps"][1:]:
         assert s["locked"] and s["prerequisite"] == "Data Overview" and s["prerequisite_text"] == payloads.CONFIRM_FIRST
     assert payloads.qc_payload(run)["can_run"] is False
@@ -921,7 +924,7 @@ def test_later_steps_are_locked_until_species_and_tissue_are_confirmed(mouse_10x
     assert step(payload, "data_overview")["status"] == "done" and step(payload, "data_overview")["waiting"] is None
     assert not any(s["locked"] for s in payload["steps"]) and payloads.qc_payload(run)["can_run"] is True
     assert "(Mouse · Brain)" in step(payload, "data_overview")["confirmation"]
-    assert payload["run_log"][-1] == {"label": "Data Overview", "text": "Species and tissue confirmed: Mouse · Brain",
+    assert payload["run_log"][-1] == {"label": "Data Overview", "text": "Species and tissue confirmed: Mouse · Brain · Raw counts",
                                       "ran_at": run.history[-1]["ran_at"]}
 
 
@@ -949,11 +952,16 @@ def test_species_suggestion_for_species_the_app_does_not_list():
 
 
 def test_metadata_from_the_browser():
-    assert payloads.metadata_from_browser({"species": "human", "tissue": "blood", "about": "x"}) == (
-        "human", "blood", "x", None)
-    assert payloads.metadata_from_browser({"species": "human", "tissue": "blood", "tissues": ["Blood"]}) == (
-        "human", "blood", None, None)  # PanglaoDB tissues sent by an old page are ignored
-    assert payloads.metadata_from_browser({"species": "other"}) == ("other", None, None, None)
+    raw = {"values": "raw", "where": None, "logged": None}
+    assert payloads.metadata_from_browser({"species": "human", "tissue": "blood", "about": "x", "values": "raw"}) == (
+        "human", "blood", "x", None, raw)
+    assert payloads.metadata_from_browser({"species": "human", "tissue": "blood", "tissues": ["Blood"],
+                                           "values": "raw"}) == (
+        "human", "blood", None, None, raw)  # PanglaoDB tissues sent by an old page are ignored
+    assert payloads.metadata_from_browser({"species": "other", "values": "normalized", "where": "X", "logged": True}) == (
+        "other", None, None, None, {"values": "normalized", "where": "X", "logged": True})
+    with pytest.raises(payloads.InputError, match="raw counts or normalized"):
+        payloads.metadata_from_browser({"species": "other"})
     for values, message in [({}, "Choose the species"), ({"species": "zebrafish"}, "Choose the species"),
                             ({"species": "mouse"}, "Choose the tissue"),
                             ({"species": "mouse", "tissues": ["Brain"]}, "Choose the tissue"),

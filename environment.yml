@@ -247,6 +247,7 @@ dependencies:
       - aiohttp==3.14.5
       - aioitertools==0.13.0
       - aiosignal==1.4.0
+      - biocutils==0.5.1
       - botocore==1.43.117
       - celltypist==1.7.1
       - cellxgene-census==1.18.0
@@ -265,6 +266,7 @@ dependencies:
       - pyarrow==26.0.1
       - pyarrow-hotfix==0.7
       - pydeseq2==0.5.4
+      - rds2py==0.10.6
       - requests==2.34.2
       - s3fs==2026.9.0
       - session-info==1.0.1

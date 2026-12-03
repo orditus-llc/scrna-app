@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from scrna_analysis import broad_types, celltypist_models  # noqa: E402
-from scrna_analysis.census_markers import ONTOLOGY_FILE, read_cell_ontology  # noqa: E402
+from scrna_analysis.census_markers import read_cell_ontology  # noqa: E402
+from scrna_analysis.marker_sources import ontology_names, tidy  # noqa: E402  (shared with the marker sources)
 
 # Models for species the app can't type cells for yet (analyst, 2026-11-16): no table drafted.
 SKIPPED = {"Adult_CynomolgusMacaque_Hippocampus.pkl", "Adult_Pig_Hippocampus.pkl",
@@ -78,29 +79,6 @@ PATTERNS: list[tuple[str, str]] = [
     (r"epithel|\bepi\b|enterocyte|colonocyte|goblet|\bclub\b|ionocyte|\btuft\b|\bat[12]\b|alveolar type|pneumocyte|keratinocyte"
      r"|hepatocyte|cholangiocyte|acinar|\bductal?\b", "epithelial cell"),
 ]
-
-
-def tidy(text: str) -> str:
-    """Lower case, underscores and hyphens as spaces, plural words made singular."""
-    text = re.sub(r"[_\s]+", " ", text.strip().lower())
-    words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in text.split(" ")]
-    return " ".join(words)
-
-
-def ontology_names(path: Path = ONTOLOGY_FILE) -> dict[str, str]:
-    """Tidied term name or exact synonym -> term ID (only names that point to one term)."""
-    names: dict[str, set[str]] = {}
-    term = None
-    for line in path.read_text().splitlines():
-        if line == "[Term]":
-            term = None
-        elif line.startswith("id: CL:"):
-            term = line[4:].strip()
-        elif term and line.startswith("name: "):
-            names.setdefault(tidy(line[6:]), set()).add(term)
-        elif term and line.startswith("synonym: ") and " EXACT" in line:
-            names.setdefault(tidy(line.split('"')[1]), set()).add(term)
-    return {name: next(iter(ids)) for name, ids in names.items() if len(ids) == 1}
 
 
 def draft(label: str, names: dict[str, str], ontology: dict[str, dict]) -> tuple[str, str]:

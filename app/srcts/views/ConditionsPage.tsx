@@ -30,6 +30,7 @@ interface ConditionBoxes {
   test: string;
   group_by: string;
   paired_by: string; // "" = don't pair
+  adjust_for: string; // "" = don't adjust
   groups: string[] | "all";
   min_cells: string;
   min_gene_counts: string;
@@ -42,6 +43,7 @@ function toBoxes(s: ConditionSettings, groups: string[] | null): ConditionBoxes 
     test: s.test ?? "",
     group_by: s.group_by,
     paired_by: s.paired_by ?? "",
+    adjust_for: s.adjust_for ?? "",
     groups: groups ?? "all",
     min_cells: String(s.min_cells),
     min_gene_counts: String(s.min_gene_counts),
@@ -148,7 +150,25 @@ function ConditionsContent({
               reference={settings.default.paired_by ?? ""}
               note={options.pairing.length === 0 ? "No column pairs the samples, so they are compared unpaired." : undefined}
             />
+            {options.adjust.length > 0 && (
+              <RuledSelect
+                id="cc_adjust_for"
+                label="Adjust for"
+                help="Takes a per-sample difference such as batch into account in both tests (~ batch + condition), so a batch effect isn't mistaken for a change between conditions. Refused when the batch can't be told apart from the condition."
+                value={boxes.adjust_for}
+                options={[{ value: "", label: "Nothing" }, ...options.adjust.map((c) => ({ value: c, label: c }))]}
+                onChange={(adjust_for) => set({ adjust_for })}
+                reference={settings.default.adjust_for ?? ""}
+              />
+            )}
             <SubTitle>Groups to test for gene changes</SubTitle>
+            {data.genes_text ? (
+              // Normalized values: only the cell shares can be compared.
+              <InfoBox label="Gene changes" className="text-[14px]">
+                {data.genes_text} Shares are compared for every group.
+              </InfoBox>
+            ) : (
+              <>
             <GroupPicker
               groups={grouping?.groups ?? []}
               chosen={boxes.groups}
@@ -158,6 +178,8 @@ function ConditionsContent({
               {nChosen} {nChosen === 1 ? "group" : "groups"} · about {Math.max(1, Math.round((nChosen * 8) / 60))} min. Shares are
               compared for every group.
             </p>
+              </>
+            )}
             <MoreSection
               title="More settings"
               note={
@@ -202,7 +224,7 @@ function ConditionsContent({
             <SettingsReset onReset={() => setBoxes(toBoxes(settings.default, null))} changedSinceRun={changedSinceRun} />
           </>
         }
-        results={r ? <ConditionResults results={r} /> : <Empty>Run Compare Conditions to see what changed between the conditions.</Empty>}
+        results={r ? <ConditionResults results={r} genesText={data.genes_text} /> : <Empty>Run Compare Conditions to see what changed between the conditions.</Empty>}
       />
       <StepBar
         label="Compare Conditions"
@@ -210,7 +232,7 @@ function ConditionsContent({
         status={data.status}
         blocked={!data.enabled}
         busy={run.busy}
-        busyText={`Running Compare Conditions (about ${Math.max(1, Math.round((nChosen * 8) / 60))} min)…`}
+        busyText={data.genes_text ? "Running Compare Conditions…" : `Running Compare Conditions (about ${Math.max(1, Math.round((nChosen * 8) / 60))} min)…`}
         error={run.error}
         changedSinceRun={changedSinceRun}
         willClear={[]}
@@ -266,7 +288,7 @@ function GroupPicker({
 
 type Results = NonNullable<ConditionsPayload["results"]>;
 
-function ConditionResults({ results }: { results: Results }) {
+function ConditionResults({ results, genesText }: { results: Results; genesText: string | null }) {
   const [view, setView] = useState<"shares" | "genes">("shares");
   const d = results.design;
   const nRef = d.samples.filter((s) => s.side === "reference").length;
@@ -276,7 +298,8 @@ function ConditionResults({ results }: { results: Results }) {
       <InfoBox label="What was compared" className="flex flex-col gap-1">
         <p className="m-0 text-[14px] text-body">
           <b className="text-ink">{d.test}</b> ({nTest} samples) against <b className="text-ink">{d.reference}</b> ({nRef} samples)
-          {d.paired_by ? `, paired by ${d.paired_by} (${nTest} pairs)` : ", unpaired"} · cells grouped by{" "}
+          {d.paired_by ? `, paired by ${d.paired_by} (${nTest} pairs)` : ", unpaired"}
+          {d.adjust_for ? `, adjusted for ${d.adjust_for}` : ""} · cells grouped by{" "}
           {results.grouping_label.toLowerCase()}.
         </p>
         <p className="m-0 text-[13px] text-muted">
@@ -294,7 +317,13 @@ function ConditionResults({ results }: { results: Results }) {
         active={view}
         onChange={setView}
       >
-        {view === "shares" ? <SharesView results={results} /> : <GenesView results={results} />}
+        {view === "shares" ? (
+          <SharesView results={results} />
+        ) : genesText ? (
+          <InfoBox className="text-[14px]">{genesText}</InfoBox>
+        ) : (
+          <GenesView results={results} />
+        )}
       </Tabs>
     </>
   );
@@ -359,8 +388,9 @@ function SharesView({ results }: { results: Results }) {
         {results.settings.group_by === "leiden" &&
           " When a condition changes expression strongly, clusters can split by condition, so their shares change without any change in cell numbers; compare cell types to see changes in numbers."}{" "}
         <InfoTip label="About the share test">
-          Each sample's share of the group is logit-transformed and compared between the conditions with a t-test (paired when
-          samples are paired), as in the propeller method. p-values are adjusted for testing many groups.
+          Each sample's share of the group is logit-transformed and compared between the conditions with a moderated t-test
+          (paired or adjusted when set), as in the propeller method: it borrows strength across groups, which steadies the
+          result when there are few samples. p-values are adjusted for testing many groups.
         </InfoTip>
       </p>
       <PlotlyChart

@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from scrna_analysis import moderated_t
 from scrna_analysis.params import ConditionParams
 
 MIN_SAMPLES_PER_CONDITION = 2  # sample-to-sample variation can't be estimated from fewer
@@ -39,6 +40,9 @@ MAX_GROUP_VALUES = 200  # a pairing or group column with more values than this i
 # Statuses of a group's pseudobulk test.
 TESTED = "tested"
 TOO_FEW_SAMPLES = "too_few_samples"
+NEEDS_RAW_COUNTS = "needs_raw_counts"  # the input was normalized values: the gene test can't run
+NEEDS_RAW_COUNTS_TEXT = ("The gene test needs raw counts, and this analysis uses normalized values "
+                         "(as confirmed on Data Overview).")
 
 
 class ConditionError(ValueError):
@@ -54,6 +58,7 @@ class Design:
     test: str
     paired_by: str | None
     excluded: tuple[str, ...] = ()  # samples of other conditions (or incomplete pairs), left out
+    adjust_for: str | None = None  # a per-sample column (e.g. batch) in both tests' model ("covariate")
 
     @property
     def paired(self) -> bool:
@@ -65,7 +70,7 @@ class GroupTest:
     """One group's pseudobulk test."""
 
     group: str
-    status: str  # TESTED or TOO_FEW_SAMPLES
+    status: str  # TESTED, TOO_FEW_SAMPLES or NEEDS_RAW_COUNTS
     samples_used: tuple[str, ...]
     samples_left_out: tuple[str, ...]  # too few of this group's cells
     n_genes_tested: int = 0
@@ -83,23 +88,52 @@ class ComparisonSummary:
 # --- The design --------------------------------------------------------------------------------------
 
 def sample_conditions(obs: pd.DataFrame, sample_key: str, condition_key: str,
-                      paired_by: str | None = None) -> pd.DataFrame:
-    """One row per sample: its condition (and its pair, if `paired_by`). Raises when a sample has
-    several conditions or several pair values."""
-    for column in (sample_key, condition_key, paired_by):
+                      paired_by: str | None = None, adjust_for: str | None = None) -> pd.DataFrame:
+    """One row per sample: its condition (and its pair, if `paired_by`; its covariate, if
+    `adjust_for`). Raises when a sample has several values of any of them."""
+    for column in (sample_key, condition_key, paired_by, adjust_for):
         if column is not None and column not in obs:
             raise ConditionError(f"There is no '{column}' column in the data.")
-    cols = [condition_key] + ([paired_by] if paired_by else [])
+    if adjust_for is not None and adjust_for in (condition_key, paired_by, sample_key):
+        raise ConditionError("Adjust for a column other than the condition, the samples or the pairing.")
+    cols = [condition_key] + ([paired_by] if paired_by else []) + ([adjust_for] if adjust_for else [])
     per = obs[[sample_key] + cols].astype(str).drop_duplicates()
     many = per[sample_key].value_counts()
     if (many > 1).any():
         name = many.index[many > 1][0]
-        what = "condition" if per.groupby(sample_key)[condition_key].nunique().get(name, 1) > 1 else "subject"
-        raise ConditionError(f"Sample {name} has cells with more than one {what}, so it can't be compared.")
+        what = next(c for c in cols if per[per[sample_key] == name][c].nunique() > 1)
+        label = {condition_key: "condition", paired_by: "subject"}.get(what, f"'{what}' value")
+        raise ConditionError(f"Sample {name} has cells with more than one {label}, so it can't be compared.")
     out = per.set_index(sample_key).rename(columns={condition_key: "condition"})
     if paired_by:
         out = out.rename(columns={paired_by: "pair"})
+    if adjust_for:
+        out = out.rename(columns={adjust_for: "covariate"})
     return out.sort_index()
+
+
+def adjust_choices(obs: pd.DataFrame, sample_key: str, condition_key: str) -> list[str]:
+    """Columns that can be adjusted for (e.g. batch): one value per sample, 2 or more values, fewer
+    values than samples (otherwise every sample is its own level), and not the condition itself."""
+    out = []
+    n_samples = obs[sample_key].astype(str).nunique()
+    for column in obs.columns:
+        if column in (sample_key, condition_key):
+            continue
+        values = obs[column]
+        if not (isinstance(values.dtype, pd.CategoricalDtype) or values.dtype == object) or values.isna().any():
+            continue
+        per = obs[[sample_key, condition_key, column]].astype(str).drop_duplicates()
+        if per[sample_key].duplicated().any():
+            continue  # not one value per sample
+        levels = per[column].nunique()
+        if not 2 <= levels < n_samples or levels > MAX_GROUP_VALUES:
+            continue
+        if per.groupby(column)[condition_key].nunique().max() == 1 and \
+                per.groupby(condition_key)[column].nunique().max() == 1:
+            continue  # the same as the condition
+        out.append(str(column))
+    return out
 
 
 def pairing_choices(obs: pd.DataFrame, sample_key: str, condition_key: str) -> list[str]:
@@ -126,7 +160,7 @@ def pairing_choices(obs: pd.DataFrame, sample_key: str, condition_key: str) -> l
 
 
 def make_design(samples: pd.DataFrame, reference: str | None, test: str | None,
-                paired_by: str | None = None) -> Design:
+                paired_by: str | None = None, adjust_for: str | None = None) -> Design:
     """Choose the samples to compare. Samples of other conditions are left out; when paired, only
     subjects with a sample in both conditions are kept. Raises with the reason when there aren't
     enough samples."""
@@ -163,7 +197,41 @@ def make_design(samples: pd.DataFrame, reference: str | None, test: str | None,
                                  f"comparing conditions needs at least {MIN_SAMPLES_PER_CONDITION} samples in each "
                                  "(replicates), so sample-to-sample variation can be measured.")
     chosen["side"] = np.where(chosen["condition"] == reference, "reference", "test")
-    return Design(samples=chosen, reference=reference, test=test, paired_by=paired_by, excluded=tuple(sorted(excluded)))
+    design = Design(samples=chosen, reference=reference, test=test, paired_by=paired_by,
+                    excluded=tuple(sorted(excluded)), adjust_for=adjust_for)
+    if adjust_for is not None:
+        if "covariate" not in chosen or chosen["covariate"].nunique() < 2:
+            raise ConditionError(f"The compared samples all have the same {adjust_for}, so there is nothing to adjust "
+                                 "for. Compare without adjusting.")
+        problem = _model_problem(model_matrix(design, list(chosen.index)))
+        if problem:
+            raise ConditionError(f"{adjust_for.capitalize()} can't be told apart from the condition"
+                                 f"{' or the pairing' if design.paired else ''} in these samples ({problem}), so the "
+                                 f"change can't be estimated. Compare without adjusting for {adjust_for}.")
+    return design
+
+
+def model_matrix(design: Design, samples: list[str]) -> pd.DataFrame:
+    """The linear model of both tests for these samples: intercept, condition (test = 1), one column
+    per pair after the first (paired), one per covariate level after the first (adjusted)."""
+    d = design.samples.loc[samples]
+    x = pd.DataFrame({"intercept": 1.0, "condition": (d["side"] == "test").astype(float)}, index=samples)
+    for column, prefix in (("pair", "pair"), ("covariate", "cov")):
+        if column in d and (column == "covariate" or design.paired):
+            levels = sorted(d[column].unique())
+            for level in levels[1:]:
+                x[f"{prefix}:{level}"] = (d[column] == level).astype(float)
+    return x
+
+
+def _model_problem(x: pd.DataFrame) -> str | None:
+    """Why the model can't be fitted (None when it can): a column that the others explain, or no
+    samples left over to measure the variation."""
+    if np.linalg.matrix_rank(x.to_numpy()) < x.shape[1]:
+        return "each level holds only one condition"
+    if x.shape[0] <= x.shape[1]:
+        return "too few samples for the number of levels"
+    return None
 
 
 def natural_key(name: str) -> tuple:
@@ -189,26 +257,51 @@ def logit_shares(counts: pd.DataFrame) -> pd.DataFrame:
     return np.log(shares / (1 - shares))
 
 
-def composition_test(counts: pd.DataFrame, design: Design) -> pd.DataFrame:
+def condition_effect(y: pd.DataFrame, x: pd.DataFrame) -> pd.DataFrame:
+    """Ordinary least squares of every column of `y` (samples × groups) on the model `x`: the condition
+    coefficient, its standard error, t statistic, residual degrees of freedom and two-sided p-value.
+    With only intercept + condition this is the two-sample t-test (equal variances); with pairs, the
+    paired t-test; with a covariate, the condition effect adjusted for it."""
+    X, Y = x.to_numpy(), y.loc[x.index].to_numpy(dtype=float)
+    xtx_inv = np.linalg.inv(X.T @ X)
+    beta = xtx_inv @ X.T @ Y
+    resid = Y - X @ beta
+    df = X.shape[0] - X.shape[1]
+    sigma2 = (resid ** 2).sum(axis=0) / df
+    col = list(x.columns).index("condition")
+    se = np.sqrt(sigma2 * xtx_inv[col, col])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = beta[col] / se
+    p = 2 * stats.t.sf(np.abs(t), df)
+    return pd.DataFrame({"effect": beta[col], "se": se, "t": t, "df": df, "p": p, "sigma2": sigma2}, index=y.columns)
+
+
+def composition_test(counts: pd.DataFrame, design: Design, moderated: bool = True) -> pd.DataFrame:
     """Per group: mean share in each condition, the change, t statistic, p-value and BH-adjusted
-    p-value (across groups). Groups with no cells in the compared samples are left out."""
+    p-value (across groups). Groups with no cells in the compared samples are left out. The test is the
+    condition coefficient of a linear model of the logit shares (`condition_effect`), adjusted for the
+    pairing and the covariate when the design has them. `moderated` (default, as propeller does): limma's
+    robust empirical Bayes moderated t (`moderated_t`), which borrows strength across groups; False gives
+    the ordinary t-tests."""
     counts = counts.loc[:, counts.sum(axis=0) > 0]
     shares = counts.div(counts.sum(axis=1), axis=0)
     transformed = logit_shares(counts)
     side = design.samples["side"]
     ref, test = side.index[side == "reference"], side.index[side == "test"]
-    if design.paired:
-        pairs = design.samples["pair"]
-        ref = sorted(ref, key=lambda s: pairs[s])
-        test = sorted(test, key=lambda s: pairs[s])
+    x = model_matrix(design, list(design.samples.index))
+    fit = condition_effect(transformed, x)
+    if moderated:
+        col = list(x.columns).index("condition")
+        stdev = float(np.sqrt(np.linalg.inv(x.to_numpy().T @ x.to_numpy())[col, col]))
+        m = moderated_t.moderated_t(fit["effect"].to_numpy(), stdev, fit["sigma2"].to_numpy(),
+                                    int(fit["df"].iloc[0]), robust=True)
+        fit = fit.assign(t=m.t, p=m.p, df=m.df_total)
     rows = []
     for group in counts.columns:
-        a, b = transformed.loc[ref, group].to_numpy(), transformed.loc[test, group].to_numpy()
-        t = stats.ttest_rel(b, a) if design.paired else stats.ttest_ind(b, a, equal_var=True)
         mean_ref, mean_test = float(shares.loc[ref, group].mean()), float(shares.loc[test, group].mean())
         rows.append({"group": group, "mean_share_reference": mean_ref, "mean_share_test": mean_test,
                      "log2_ratio": float(np.log2((mean_test + 1e-12) / (mean_ref + 1e-12))),
-                     "t": float(t.statistic), "p": float(t.pvalue),
+                     "t": float(fit.loc[group, "t"]), "p": float(fit.loc[group, "p"]), "df": float(fit.loc[group, "df"]),
                      "cells_reference": int(counts.loc[ref, group].sum()), "cells_test": int(counts.loc[test, group].sum())})
     out = pd.DataFrame(rows)
     p = out["p"].to_numpy()
@@ -249,7 +342,16 @@ def _codes(design: Design, samples: list[str]) -> pd.DataFrame:
     if design.paired:
         pairs = sorted(d["pair"].unique())
         meta["pair"] = d["pair"].map({p: f"p{i}" for i, p in enumerate(pairs)}).to_numpy()
+    if design.adjust_for is not None:
+        levels = sorted(d["covariate"].unique())
+        meta["covariate"] = d["covariate"].map({v: f"c{i}" for i, v in enumerate(levels)}).to_numpy()
     return meta
+
+
+def design_formula(design: Design) -> str:
+    """The pseudobulk model, e.g. "~pair + covariate + condition" (the condition last: the tested effect)."""
+    terms = (["pair"] if design.paired else []) + (["covariate"] if design.adjust_for else []) + ["condition"]
+    return "~" + " + ".join(terms)
 
 
 def expression_test(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, group: str, design: Design,
@@ -273,6 +375,12 @@ def expression_test(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, g
         return GroupTest(group=group, status=TOO_FEW_SAMPLES, samples_used=tuple(keep), samples_left_out=left_out,
                          reason=(f"Only {have} {unit} with at least {params.min_cells} cells of this group; the test "
                                  f"needs {MIN_SAMPLES_PER_CONDITION}."))
+    if design.adjust_for is not None:  # the samples left can make the covariate and the condition inseparable
+        problem = _model_problem(model_matrix(design, keep))
+        if problem:
+            return GroupTest(group=group, status=TOO_FEW_SAMPLES, samples_used=tuple(keep), samples_left_out=left_out,
+                             reason=(f"With the samples that have at least {params.min_cells} cells of this group, "
+                                     f"{design.adjust_for} can't be told apart from the condition ({problem})."))
     table, _ = pseudobulk(counts, groups, samples, group, keep)
     table = table.loc[:, table.sum(axis=0) >= params.min_gene_counts]
     if table.shape[1] == 0:
@@ -283,7 +391,7 @@ def expression_test(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, g
 
     logging.getLogger("pydeseq2").setLevel(logging.WARNING)
     meta = _codes(design, keep)
-    formula = "~pair + condition" if design.paired else "~condition"
+    formula = design_formula(design)
     dds = DeseqDataSet(counts=table, metadata=meta, design=formula, quiet=True, n_cpus=1)
     dds.deseq2()
     res = DeseqStats(dds, contrast=["condition", "B", "A"], alpha=params.max_adj_p, quiet=True, n_cpus=1)
@@ -299,21 +407,27 @@ def expression_test(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, g
 # --- Both --------------------------------------------------------------------------------------------------
 
 def compare_conditions(counts: ad.AnnData, obs: pd.DataFrame, sample_key: str, condition_key: str,
-                       params: ConditionParams, groups_to_test: list[str] | None = None) -> ComparisonSummary:
+                       params: ConditionParams, groups_to_test: list[str] | None = None,
+                       raw_counts: bool = True) -> ComparisonSummary:
     """Both tests. `counts`: raw counts of the analyzed cells (all genes kept after QC); `obs`: the
     same cells with the sample, condition, group and (if paired) subject columns. `groups_to_test`:
-    the groups for the expression test (None = all)."""
+    the groups for the expression test (None = all). `raw_counts=False` (normalized input): only the
+    cell shares are compared; each group's gene test gets status NEEDS_RAW_COUNTS with the reason."""
     if params.group_by not in obs:
         raise ConditionError(f"There is no '{params.group_by}' column to group the cells by.")
     if params.min_cells < 1 or params.min_gene_counts < 0 or not 0 < params.max_adj_p < 1:
         raise ConditionError("Check the settings: min cells at least 1, min gene counts at least 0, and the adjusted "
                              "p-value between 0 and 1.")
     obs = obs.loc[counts.obs_names]
-    samples = sample_conditions(obs, sample_key, condition_key, params.paired_by)
-    design = make_design(samples, params.reference, params.test, params.paired_by)
+    samples = sample_conditions(obs, sample_key, condition_key, params.paired_by, params.adjust_for)
+    design = make_design(samples, params.reference, params.test, params.paired_by, params.adjust_for)
     composition = composition_test(cell_counts(obs, sample_key, params.group_by, design), design)
     all_groups = list(composition["group"])
     chosen = all_groups if groups_to_test is None else [g for g in all_groups if g in set(groups_to_test)]
+    if not raw_counts:
+        expression = {g: GroupTest(group=g, status=NEEDS_RAW_COUNTS, samples_used=(), samples_left_out=(),
+                                   reason=NEEDS_RAW_COUNTS_TEXT) for g in chosen}
+        return ComparisonSummary(design=design, composition=composition, expression=expression)
     expression = {g: expression_test(counts, obs[params.group_by], obs[sample_key], g, design, params) for g in chosen}
     return ComparisonSummary(design=design, composition=composition, expression=expression)
 
@@ -332,7 +446,7 @@ def short_summary(summary: ComparisonSummary, max_adj_p: float) -> dict:
     """A few numbers for the run log."""
     d = summary.design
     tested = [t for t in summary.expression.values() if t.status == TESTED]
-    return {"reference": d.reference, "test": d.test, "paired_by": d.paired_by,
+    return {"reference": d.reference, "test": d.test, "paired_by": d.paired_by, "adjust_for": d.adjust_for,
             "n_samples": {d.reference: int((d.samples["side"] == "reference").sum()),
                           d.test: int((d.samples["side"] == "test").sum())},
             "n_groups": int(len(summary.composition)),

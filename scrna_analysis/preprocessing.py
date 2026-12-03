@@ -3,7 +3,8 @@
 Order (same as the validated reference analysis), applied to QC-filtered raw counts:
 
 1. `normalize_and_log`: keep raw counts in `layers["counts"]`, normalize each cell to the
-   same total, then log1p.
+   same total, then log1p. For values that are already normalized (the user's answer on Data
+   Overview), `use_normalized` takes them as they are and applies the log only if it's missing.
 2. `find_hvgs`: flag highly variable genes (adds columns only; removes nothing).
 3. `keep_raw_and_subset`: store the log-normalized data for all genes in `adata.raw`,
    then keep only the HVGs in the working matrix.
@@ -36,9 +37,12 @@ class PreprocessingError(ValueError):
 class NormalizeSummary:
     n_cells: int
     n_genes: int
-    target_sum: float  # counts per cell after normalization (the median when params.target_sum is None)
-    median_counts_before: float  # median total counts per cell before normalization
+    target_sum: float | None  # counts per cell after normalization (the median when params.target_sum is None);
+    # for already-normalized values, the total found in them (None when it can't be told)
+    median_counts_before: float | None  # median total counts per cell before normalization (None: normalized input)
     target_is_median: bool = False  # True when target_sum came from the data (params.target_sum None)
+    already_normalized: bool = False  # the input was normalized values (normalization skipped)
+    log_applied: bool = True  # the log was applied here (False: the values were already logged)
 
 
 @dataclass(frozen=True)
@@ -94,6 +98,30 @@ def normalize_and_log(
         median_counts_before=median_before,
         target_is_median=params.target_sum is None,
     )
+    return adata, summary
+
+
+def use_normalized(adata: ad.AnnData, logged: bool, target_total: float | None = None
+                   ) -> tuple[ad.AnnData, NormalizeSummary]:
+    """For values the user confirmed are already normalized: no normalization; log1p only if
+    `logged` is False. `target_total` is the per-cell total found in the values (recorded only).
+
+    Raises `PreprocessingError` for negative values (scaled data) or values marked as logged twice.
+    """
+    from scrna_analysis.input_values import stored_values
+
+    if (stored_values(adata.X) < 0).any():
+        raise PreprocessingError("The values have negative numbers (scaled values), so they can't be analyzed.")
+    adata = adata.copy()
+    if logged:
+        adata.uns["log1p"] = {"base": None}  # as Scanpy's log1p records it (natural log)
+    else:
+        if "log1p" in adata.uns:
+            raise PreprocessingError("The file says its values are already log-transformed (uns['log1p']), but they "
+                                     "were confirmed as not log-transformed. Check the answer on Data Overview.")
+        sc.pp.log1p(adata)
+    summary = NormalizeSummary(n_cells=adata.n_obs, n_genes=adata.n_vars, target_sum=target_total,
+                               median_counts_before=None, already_normalized=True, log_applied=not logged)
     return adata, summary
 
 

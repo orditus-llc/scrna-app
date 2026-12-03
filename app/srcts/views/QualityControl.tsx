@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Note, RuledField, RuledSelect } from "../components/fields";
 import { CsvDownload } from "../components/DownloadMenu";
+import { InfoTip } from "../components/InfoTip";
 import { MitoSetting } from "../components/MitoSetting";
 import { MoreSection } from "../components/MoreSection";
 import { KeptPerSample, SampleLimitsTable, sampleLimitBoxes, sampleLimitSettings } from "../components/SampleLimits";
@@ -397,6 +398,9 @@ function FilterPanel({
           onChange={(v) => onMads({ ...mads, per_sample: v === "per_sample" })}
         />
       )}
+      {samples.length > 1 && (
+        <LeaveOutSamples samples={samples} leftOut={boxes.left_out ?? []} onChange={(left_out) => set({ left_out })} />
+      )}
       {boxes.per_sample && boxes.samples && (
         <SampleLimitsTable
           rows={boxes.samples}
@@ -517,6 +521,7 @@ const FILTER_NAMES: Record<string, string> = {
   min_genes: "min genes",
   max_n_genes_by_counts: "max genes",
   max_pct_counts_mt: "max % mitochondrial",
+  left_out: "sample left out",
 };
 
 /** The inspection a user is making: which measure and the typed range ("" = open end). */
@@ -1050,6 +1055,7 @@ function InspectSection({
 /** What each filter removes, in the order they run, next to the reference. */
 function FilterTable({ preview }: { preview: OkPreview }) {
   const setting = (row: FilterRow, value: FilterRow["setting"]): string => {
+    if (row.key === "left_out_samples") return value === 0 ? "none" : (row.samples?.join(", ") ?? String(value));
     const unit = row.key === "max_pct_counts_mt" ? "%" : "";
     if (Array.isArray(value)) {  // one per sample: the range
       const on = value.filter((v): v is number => v !== null);
@@ -1304,6 +1310,54 @@ function StatsTable({ qc }: { qc: QcPayload }) {
   );
 }
 
+/** Several samples: leave whole samples out (e.g. one that fails QC badly). Applied with Apply Filtering,
+ * so the preview shows the effect first; untick and apply again to bring a sample back. */
+function LeaveOutSamples({
+  samples,
+  leftOut,
+  onChange,
+}: {
+  samples: string[];
+  leftOut: string[];
+  onChange: (leftOut: string[]) => void;
+}) {
+  const allOut = samples.length - leftOut.length <= 1;
+  return (
+    <div className="flex flex-col gap-2 border-b border-line py-[14px]">
+      <span className="text-[14px] leading-snug">
+        <span className="font-bold">Leave out samples</span>{" "}
+        <InfoTip label="About leaving out samples">
+          Removes every cell of a sample, for example one that loses most of its cells or looks very different from the
+          others. Applied with Apply Filtering and recorded in the run record; untick it and apply again to bring the
+          sample back.
+        </InfoTip>
+      </span>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[13px]">
+        {samples.map((s) => {
+          const out = leftOut.includes(s);
+          return (
+            <label key={s} className={cn("flex items-center gap-[6px]", out && "font-bold text-accent-text")}>
+              <input
+                type="checkbox"
+                checked={out}
+                disabled={!out && allOut}
+                onChange={() => onChange(out ? leftOut.filter((x) => x !== s) : [...leftOut, s])}
+                className="accent-ink"
+              />
+              {s}
+            </label>
+          );
+        })}
+      </div>
+      {leftOut.length > 0 && (
+        <span className="text-[13px] text-muted">
+          Leaving out {leftOut.length} of {samples.length} samples. At least one sample stays.
+        </span>
+      )}
+    </div>
+  );
+}
+
 // --- Helpers ------------------------------------------------------------------------------
 
 function toBoxes(s: FilterSettings): FilterBoxes {
@@ -1316,6 +1370,7 @@ function toBoxes(s: FilterSettings): FilterBoxes {
     max_mt_off: s.max_pct_counts_mt === null,
     per_sample: (s.sample_limits?.length ?? 0) > 0,
     samples: (s.sample_limits ?? []).map(sampleLimitBoxes),
+    left_out: s.left_out_samples ?? [],
   };
 }
 
@@ -1328,6 +1383,8 @@ function sameFilter(a: FilterBoxes, b: FilterBoxes): boolean {
     x.max_genes_off === y.max_genes_off && (x.max_genes_off || num(x.max_genes) === num(y.max_genes)) &&
     x.max_mt_off === y.max_mt_off && (x.max_mt_off || num(x.max_mt) === num(y.max_mt));
   if (Boolean(a.per_sample) !== Boolean(b.per_sample)) return false;
+  const leftOut = (x: FilterBoxes) => [...(x.left_out ?? [])].sort().join("\n");
+  if (leftOut(a) !== leftOut(b)) return false;
   if (a.per_sample) {
     const as = a.samples ?? [], bs = b.samples ?? [];
     return num(a.min_cells) === num(b.min_cells) && as.length === bs.length &&

@@ -88,11 +88,13 @@ def test_annotation_records_the_reference_and_choices(reference_run):
     summary = reference_run.stage_result("annotate").summary
     table = census_markers.table_path("human", "blood", reference_run.params.annotation.census.release)
     provenance = census_markers.load_marker_table(table)[1]
-    assert summary["database"]["name"] == "CELLxGENE Census" and summary["database"]["file"] == table.name
-    assert summary["database"]["sha256"] == provenance["table_sha256"] and summary["database"]["tissues"] == ["blood"]
+    census = summary["database"]["sources"][0]  # Census, merged with CellGuide (2026-12-02)
+    assert census["name"] == "CELLxGENE Census" and census["file"] == table.name
+    assert census["sha256"] == provenance["table_sha256"] and summary["database"]["tissues"] == ["blood"]
     assert summary["no_reference"] is False
     settings = reference_run.record()["params"]["annotation"]
-    assert settings["markers"] == {"species": "human", "min_markers": 3}  # no PanglaoDB selection any more
+    assert settings["markers"] == {"species": "human", "min_markers": 3, "literature": ["cellguide", "cellmarker"],
+                                   "clean_literature": True, "literature_genes_only": True, "cellmarker_min_papers": 3}
     assert settings["census"] == {"tissue": "blood", "release": "2025-11-08"}
     assert sum(summary["label_counts"].values()) == reference_run.result().n_obs
 
@@ -273,8 +275,10 @@ def test_other_input_and_settings_match_modules_by_hand(raw_data_path, tmp_path)
     rng = np.random.default_rng(21)
     subset_path = tmp_path / "subset.h5ad"
     raw[np.sort(rng.choice(raw.n_obs, 800, replace=False))].copy().write_h5ad(subset_path)
+    a = P.annotation  # the modules by hand use the Census table alone (the merge has its own tests)
     params = replace(
         P,
+        annotation=replace(a, markers=replace(a.markers, literature=()), test=replace(a.test, shared_type_on_tie=False)),
         filter=FilterParams(min_genes=300, max_n_genes_by_counts=2000, max_pct_counts_mt=5.0),
         pca=PCAParams(n_comps=20),
         neighbors=NeighborsParams(n_neighbors=15, n_pcs=20),
@@ -339,6 +343,7 @@ def test_annotation_needs_a_tissue_and_a_failure_changes_nothing(raw_data_path):
 def test_a_tissue_without_a_census_table_runs_without_the_marker_check(raw_data_path, tmp_path):
     """No error: every cluster "no_reference", and the note says why (PanglaoDB fallback removed)."""
     run = AnalysisRun(raw_data_path, REFERENCE_PRESET, census_dir=tmp_path)  # an empty folder: no tables
+    run.cellguide_dir = run.cellmarker_dir = tmp_path  # and no literature lists
     for stage in ("load", "compute_qc_metrics", "apply_filter", "preprocess", "reduce_dimensions", "cluster",
                   "find_markers", "annotate"):
         getattr(run, stage)()
@@ -346,7 +351,9 @@ def test_a_tissue_without_a_census_table_runs_without_the_marker_check(raw_data_
     assert summary["no_reference"] is True and summary["database"] is None
     assert {c["status"] for c in summary["clusters"]} == {"no_reference"}
     assert summary["notes"] == ["There's no CELLxGENE Census reference for blood yet, so the marker check "
-                                "didn't run. More Census references are being added."]
+                                "didn't run. More Census references are being added.",
+                                "CellGuide canonical markers and CellMarker 2.0 aren't installed here, so the marker "
+                                "check used the other references only."]
 
 
 def test_mito_filter_stays_on_when_genes_are_found(raw_data_path):
@@ -471,7 +478,7 @@ def test_metadata_must_be_confirmed_before_the_analysis_continues(mouse_10x_path
     with pytest.raises(PipelineError, match="Load the data before confirming"):
         run.confirm_metadata("mouse", "brain")
     run.load()
-    with pytest.raises(PipelineError, match="Confirm the species and tissue on Data Overview first"):
+    with pytest.raises(PipelineError, match="Confirm your data on Data Overview first"):
         run.compute_qc_metrics()
     for species, tissue, about, message in [
         ("", "brain", None, "Choose the species"),

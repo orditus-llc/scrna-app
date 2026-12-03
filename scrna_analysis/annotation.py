@@ -38,6 +38,8 @@ from scipy import stats
 from scrna_analysis.params import EnrichmentParams
 
 UNRESOLVED = "Unresolved"
+SHARED_TYPE = "shared_type"  # status: a tie resolved to the broader type the tied cell types share
+CONFIDENT_STATUSES = ("confident", SHARED_TYPE)  # the marker check gave an answer
 PREDICTION_KEY = "cell_type_predicted"  # obs column with the predicted labels
 RECORD_KEY = "cell_type_prediction"  # uns entry: JSON text with settings and evidence
 MARKER_RESULT_KEY = "rank_genes_groups"
@@ -116,6 +118,7 @@ def enrichment_table(
 def predict_cell_types(
     adata: ad.AnnData, marker_sets: Mapping[str, Iterable[str]], params: EnrichmentParams,
     related: Callable[[str, str], bool] | None = None,
+    shared_type: Callable[[list[str]], str | None] | None = None,
 ) -> tuple[ad.AnnData, AnnotationSummary]:
     """Predict a cell type per cluster with the over-representation test (module docstring).
 
@@ -123,6 +126,11 @@ def predict_cell_types(
     of "B cell"), whether two cell types are the same lineage. The runner-up is then the best cell
     type *not* related to the best one, so a parent or child of the best match never makes a
     cluster ambiguous. None: every other cell type counts.
+
+    `shared_type(cell_types)` (used when `params.shared_type_on_tie`): for a cluster whose only problem
+    is a tie, the tied cell types (the best and every significant candidate within `ambiguity_fold` of
+    it) -> the broader type they share, or None. With a name, the cluster gets it with the status
+    "shared_type" (`tied_with` lists the tied types); otherwise it stays Unresolved ("ambiguous").
 
     Writes `obs["cell_type_predicted"]` (may contain "Unresolved") and
     `uns["cell_type_prediction"]` (JSON text with the method, settings and per-cluster result).
@@ -148,12 +156,21 @@ def predict_cell_types(
         if (second is not None and second["adj_p"] < params.max_adj_p
                 and second["adj_p"] < best["adj_p"] * params.ambiguity_fold):
             reasons.append("ambiguous")
+        label, status, tied_with = (best["cell_type"] if not reasons else UNRESOLVED,
+                                    reasons[0] if reasons else "confident", None)
+        if reasons == ["ambiguous"] and params.shared_type_on_tie and shared_type is not None:
+            tied = list(ordered.loc[(ordered["adj_p"] < params.max_adj_p)
+                                    & (ordered["adj_p"] < best["adj_p"] * params.ambiguity_fold), "cell_type"])
+            name = shared_type(tied)
+            if name:
+                label, status, tied_with, reasons = name, SHARED_TYPE, ", ".join(tied), []
         rows.append({
             "cluster": cluster,
             "n_cells": int(sizes[cluster]),
-            "predicted_label": best["cell_type"] if not reasons else UNRESOLVED,
-            "status": reasons[0] if reasons else "confident",
+            "predicted_label": label,
+            "status": status,
             "reasons": ", ".join(reasons),
+            "tied_with": tied_with,
             "best_candidate": best["cell_type"],
             "overlap": int(best["overlap"]),
             "n_markers": int(best["n_markers"]),
@@ -195,6 +212,7 @@ def predict_cell_types(
         "settings": {
             "top_n_genes": params.top_n_genes, "max_adj_p": params.max_adj_p,
             "min_overlap": params.min_overlap, "ambiguity_fold": params.ambiguity_fold,
+            **({"shared_type_on_tie": True} if params.shared_type_on_tie else {}),
             "marker_sets": {ct: list(gs) for ct, gs in marker_sets.items()},
         },
         "clusters": _records(clusters),
@@ -213,7 +231,7 @@ def no_reference(adata: ad.AnnData, reason: str) -> tuple[ad.AnnData, Annotation
     order = list(adata.obs[groupby].cat.categories) if hasattr(adata.obs[groupby], "cat") else sorted(sizes.index)
     clusters = pd.DataFrame([{
         "cluster": str(cluster), "n_cells": int(sizes.get(str(cluster), 0)), "predicted_label": UNRESOLVED,
-        "status": "no_reference", "reasons": "no_reference", "best_candidate": None, "overlap": 0,
+        "status": "no_reference", "reasons": "no_reference", "tied_with": None, "best_candidate": None, "overlap": 0,
         "n_markers": 0, "adj_p": None, "matching_markers": "", "second_candidate": None,
         "second_overlap": None, "second_adj_p": None,
     } for cluster in order])

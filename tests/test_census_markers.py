@@ -171,8 +171,12 @@ def write_table(folder, types):
 
 
 def annotate(run, **census):
+    """These tests are about the Census table on its own: no literature lists, no shared-type rule (both have
+    their own tests in test_literature_markers.py)."""
     census = {"tissue": "blood", **census}  # each test starts from blood
-    params = replace(run.params.annotation, census=replace(run.params.annotation.census, **census))
+    a = run.params.annotation
+    params = replace(a, census=replace(a.census, **census), markers=replace(a.markers, literature=()),
+                     test=replace(a.test, shared_type_on_tie=False))
     run.annotate(params)
     return run.stage_result("annotate").summary
 

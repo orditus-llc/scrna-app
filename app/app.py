@@ -44,6 +44,7 @@ DEMO_METADATA = {
     "tissue": "blood",  # the Census tissue
     "stage": "adult",
     "about": "Peripheral blood mononuclear cells from a healthy donor (PBMC3k, 10x Genomics).",
+    "values": {"values": "raw", "where": "X"},  # raw counts in the main matrix (checked when loaded)
 }
 DEMO_PATH = DEMO_METADATA["file"]
 # The several-samples demo: Kang et al. 2018 (16 samples: 8 patients, control vs interferon-beta).
@@ -56,6 +57,7 @@ DEMO_SAMPLES = {
     "stage": "adult",
     "about": "Peripheral blood mononuclear cells from 8 lupus patients, each cultured 6 hours with or without "
              "interferon-beta (Kang et al. 2018, Nature Biotechnology).",
+    "values": {"values": "raw", "where": "X"},
     "sample_columns": {"sample": "replicate", "condition": "label"},
 }
 
@@ -149,7 +151,7 @@ def server(input, output, session):
                       "data_overview")
             return
         open_dataset(DEMO_SAMPLES["file"], DEMO_SAMPLES["file"].name, DEMO_SAMPLES["label"],
-                     {k: DEMO_SAMPLES[k] for k in ("species", "tissue", "stage", "about")},
+                     {k: DEMO_SAMPLES[k] for k in ("species", "tissue", "stage", "about", "values")},
                      sample_columns=DEMO_SAMPLES["sample_columns"])
 
     @reactive.effect
@@ -184,21 +186,21 @@ def server(input, output, session):
     def _load_demo():
         if clicked(input.load_demo()):
             open_dataset(DEMO_PATH, DEMO_PATH.name, DEMO_METADATA["label"],
-                         {k: DEMO_METADATA[k] for k in ("species", "tissue", "stage", "about")})
+                         {k: DEMO_METADATA[k] for k in ("species", "tissue", "stage", "about", "values")})
 
     @reactive.effect
     @reactive.event(input.confirm_metadata)
     def _confirm_metadata():
-        """Species and tissue (and an optional description) confirmed on Data Overview."""
+        """Species, tissue and what's in the file (and an optional description) confirmed on Data Overview."""
         value = input.confirm_metadata()
         if not clicked(value):
             return
         try:
-            species, tissue, about, stage = payloads.metadata_from_browser(sent_settings(value))
+            species, tissue, about, stage, values = payloads.metadata_from_browser(sent_settings(value))
         except payloads.InputError as problem:
             tell_user(str(problem), "data_overview")
             return
-        attempt(lambda: run.confirm_metadata(species, tissue, about, stage), step="data_overview")
+        attempt(lambda: run.confirm_metadata(species, tissue, about, stage, **values), step="data_overview")
 
     # --- Quality Control ------------------------------------------------------------------
     @reactive.effect

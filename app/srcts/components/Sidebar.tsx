@@ -91,7 +91,9 @@ export function Sidebar({
                         ? step.waiting
                         : isNext && step.status === "not_run"
                           ? "Next"
-                          : STATUS_TEXT[step.status]}
+                          : step.skipped && step.status === "done"
+                            ? "Skipped (normalized data)"
+                            : STATUS_TEXT[step.status]}
                     </span>
                   </span>
                 </button>

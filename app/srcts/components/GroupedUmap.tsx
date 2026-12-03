@@ -16,7 +16,7 @@ export interface UmapGroup {
 export interface UmapCells {
   barcode: string[];
   n_genes: number[];
-  total_counts: (number | null)[];
+  total_counts: (number | null)[] | null; // null for normalized input
   pct_mt: (number | null)[] | null;
 }
 
@@ -79,7 +79,7 @@ export function GroupedUmap({
         name: byKey[key].label,
         x: idx.map((i) => umap.x[i]),
         y: idx.map((i) => umap.y[i]),
-        customdata: idx.map((i) => [cells.barcode[i], cells.n_genes[i], cells.total_counts[i], pct ? pct[i] : null, extraHover?.(i) ?? ""]),
+        customdata: idx.map((i) => [cells.barcode[i], cells.n_genes[i], cells.total_counts ? cells.total_counts[i] : null, pct ? pct[i] : null, extraHover?.(i) ?? ""]),
         marker: {
           size: shown === key ? 5.5 : 4.5,
           color: colors[key],
@@ -89,7 +89,8 @@ export function GroupedUmap({
         hovertemplate:
           `<b>%{customdata[0]}</b><br>${byKey[key].label} · ${byKey[key].n.toLocaleString("en-US")} cells<br>` +
           (extraHover ? "%{customdata[4]}<br>" : "") +
-          "Genes %{customdata[1]:,}<br>Counts %{customdata[2]:,.0f}" +
+          "Genes %{customdata[1]:,}" +
+          (cells.total_counts ? "<br>Counts %{customdata[2]:,.0f}" : "") +
           (pct ? "<br>% mito %{customdata[3]:.2f}" : "") +
           "<extra></extra>",
       };

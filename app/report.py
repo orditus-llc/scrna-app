@@ -58,7 +58,30 @@ def methods_text(run: AnalysisRun) -> str:
         parts.append(f"{len(samples)} samples" + (f" ({_join_or(conditions).replace(' or ', ' and ')} conditions)" if conditions else "")
                      + " were combined, keeping genes measured in every sample"
                      + (f" ({dropped:,} genes measured in only some samples were left out)" if dropped else "") + ".")
-    if status["filter"] == "done":
+    choice = run.values_choice
+    if choice and status["load"] == "done":
+        sources = run.stage_result("load").summary["values"]["sources"]
+        source = next((x for x in sources if x["where"] == choice["where"]), {})
+        label = source.get("label", choice["where"])
+        label = label[:1].lower() + label[1:] if label.startswith("The") else label  # "the file's "raw" part"
+        place = "" if choice["where"] == "X" else f" (taken from {label})"
+        if choice["values"] == "normalized":
+            total = (f" (each cell added up to {round(source['target_total']):,}{' before the log' if choice['logged'] else ''})"
+                     if source.get("target_total") else "")
+            parts.append(f"The input was already-normalized values supplied by the analyst{place}, "
+                         f"{'log-transformed' if choice['logged'] else 'not log-transformed'}{total}. Quality control "
+                         "filtering and normalization were therefore not performed: genes per cell were counted for "
+                         "information only, and no cells or genes were removed.")
+        elif choice.get("kind") == "log_counts":
+            parts.append(f"Raw counts{place} were stored log-transformed (log1p) and were restored exactly "
+                         "(exp(x) − 1; every value checked to be a whole number).")
+        elif choice["where"] != "X":
+            parts.append(f"Raw counts were taken from {label}.")
+    if status["filter"] == "done" and p.filter.left_out_samples:
+        left = p.filter.left_out_samples
+        parts.append(f"Sample{'s' if len(left) > 1 else ''} {_join_or(list(left)).replace(' or ', ' and ')} "
+                     f"{'were' if len(left) > 1 else 'was'} left out after quality control.")
+    if status["filter"] == "done" and not summary["filter"].get("skipped"):
         f, s = p.filter, summary["filter"]
         if f.sample_limits:
             parts.append(f"Quality control limits were set for each sample from its own cells (median ± median "
@@ -91,8 +114,14 @@ def methods_text(run: AnalysisRun) -> str:
         regress = (f" Effects of {', '.join(p.regress_out.keys)} were regressed out." if s.get("regressed") else "")
         within = (" within each sample (Scanpy's batch_key = sample; genes ranked by the number of samples in "
                   "which they are variable)" if s.get("hvg_per_sample") else "")
-        parts.append(f"Counts were normalized to {target} per cell and log-transformed (log1p); {hvg} were "
-                     f"selected{within}.{regress} Data were scaled to unit variance and clipped at {p.scale.max_value:g}.")
+        if s.get("already_normalized"):
+            first = ("The supplied values were log-transformed (log1p)" if s.get("log_applied")
+                     else "The supplied values, already log-transformed, were used as they were")
+            parts.append(f"{first}; {hvg} were selected{within}. Data were scaled to unit variance and clipped at "
+                         f"{p.scale.max_value:g}.")
+        else:
+            parts.append(f"Counts were normalized to {target} per cell and log-transformed (log1p); {hvg} were "
+                         f"selected{within}.{regress} Data were scaled to unit variance and clipped at {p.scale.max_value:g}.")
     if status["reduce_dimensions"] == "done":
         parts.append(f"Principal component analysis ({p.pca.n_comps} components, solver '{p.pca.svd_solver}') was "
                      f"followed by a neighbor graph ({p.neighbors.n_neighbors} neighbors, {p.neighbors.n_pcs} PCs) "
@@ -122,17 +151,40 @@ def methods_text(run: AnalysisRun) -> str:
         tissue = p.annotation.census.tissue
         if census:
             c = CensusMarkerParams()
-            source = (f"marker tables built from CZ CELLxGENE Discover Census (release {census['version']}; "
-                      f"healthy, primary {m.species} {census['tissues'][0]} cells; cell types with at least "
-                      f"{c.min_cells} cells from {c.min_studies} or more studies, up to {c.cells_per_type} cells each; "
-                      f"each type's top {c.top_n_genes} genes by Wilcoxon test against the cell types it is not "
-                      f"related to in the Cell Ontology, {census.get('cell_ontology_version') or 'version not recorded'})")
+            sources = census.get("sources", [census])  # merged with literature lists, or Census alone
+            from_census = next((x for x in sources if x["name"] == "CELLxGENE Census"), None)
+            pieces = []
+            if from_census:
+                pieces.append(
+                    f"marker tables built from CZ CELLxGENE Discover Census (release {from_census['version']}; "
+                    f"healthy, primary {m.species} {census['tissues'][0]} cells; cell types with at least "
+                    f"{c.min_cells} cells from {c.min_studies} or more studies, up to {c.cells_per_type} cells each; "
+                    f"each type's top {c.top_n_genes} genes by Wilcoxon test against the cell types it is not "
+                    f"related to in the Cell Ontology, {from_census.get('cell_ontology_version') or 'version not recorded'})")
+            literature = [x for x in sources if x["name"] != "CELLxGENE Census"]
+            if literature:
+                listed = " and ".join(
+                    f"{x['name']} ({'snapshot ' + str(x['snapshot']) if 'snapshot' in x else ', '.join(f['file'] for f in x.get('files', []))}"
+                    + (f"; genes reported by at least {x['min_papers']} papers" if x.get("min_papers") else "") + ")"
+                    for x in literature)
+                adds_types = not (from_census and m.literature_genes_only)
+                pieces.append(
+                    f"published marker lists from {listed}, matched to Cell Ontology terms; markers listed for "
+                    f"{census['tissues'][0]} or for all tissues were added to each cell type (a cell type without a "
+                    "list of its own took that of its closest broader type)"
+                    + (f", and cell types listed for {census['tissues'][0]} were added" if adds_types else "")
+                    + ("; ribosomal and mitochondrial genes were left out of these lists" if m.clean_literature else "")
+                    + "; gene names were compared ignoring case")
+            source = "; combined with ".join(pieces)
             parts.append(f"Cell types were predicted with an over-representation test (one-sided Fisher's exact test of "
                          f"each cluster's top {t.top_n_genes} marker genes against each cell type's markers from "
                          f"{source}; Benjamini–Hochberg adjusted). A cell type was assigned when it had at least "
                          f"{t.min_overlap} matching markers, an adjusted p-value below {t.max_adj_p:g}, and an adjusted "
                          f"p-value at least {t.ambiguity_fold:g} times smaller than any other significant candidate "
-                         "not related to it in the Cell Ontology; otherwise the cluster was left unresolved.")
+                         "not related to it in the Cell Ontology; otherwise the cluster was left unresolved"
+                         + (", except that when the only problem was a tie, the closest broader Cell Ontology type "
+                            "shared by the tied cell types was assigned if it was no broader than the app's broad cell "
+                            "types." if t.shared_type_on_tie else "."))
         else:
             parts.append(f"No CELLxGENE Census marker reference was available for {m.species} {tissue}, so no "
                          "marker-based cell type prediction was made.")
@@ -140,8 +192,12 @@ def methods_text(run: AnalysisRun) -> str:
         if ct and not ct.get("error"):
             parts.append(f"As an independent second opinion, CellTypist ({versions.get('celltypist', 'version not recorded')}; "
                          f"Domínguez Conde et al. 2022) with the ready-made model {ct['model'].removesuffix('.pkl')} "
-                         f"({ct['version']}) labeled every cell from its log-normalized expression (10,000 counts per cell, "
-                         f"as the model expects; {ct['n_genes_matched']:,} of the model's {ct['n_model_genes']:,} genes "
+                         f"({ct['version']}) labeled every cell from its log-normalized expression ("
+                         + ("the supplied normalized values brought to 10,000 per cell and log-transformed"
+                            if run.normalized_input and not ct.get("notes") else
+                            "the supplied normalized values, see the notes on CellTypist"
+                            if run.normalized_input else "10,000 counts per cell")
+                         + f", as the model expects; {ct['n_genes_matched']:,} of the model's {ct['n_model_genes']:,} genes "
                          f"present), and each cluster took the majority vote.")
         final = summary["annotate"].get("final")
         if final:
@@ -169,12 +225,18 @@ def methods_text(run: AnalysisRun) -> str:
             f"Conditions were compared with every sample counted once: {d.test} ({n_test} samples) against "
             f"{d.reference} ({n_ref} samples){paired}, with cells grouped by {grouping}. Changes in each group's share "
             "of cells were tested on logit-transformed per-sample shares (pseudo-count 0.5, as in propeller; Phipson et al. "
-            f"2022) with {'a paired' if d.paired_by else 'an'} ordinary t-test, Benjamini–Hochberg-adjusted across groups. "
+            + "2022) with a linear model of condition"
+            + (f" + {d.adjust_for}" if d.adjust_for else "") + (" + subject" if d.paired_by else "")
+            + " fitted to every group; the condition effect was tested with limma's robust empirical Bayes moderated "
+              "t-statistic (Smyth 2004; Phipson et al. 2016), as propeller does, Benjamini–Hochberg-adjusted across groups. "
+            + ("Changes in gene expression were not tested: the pseudobulk test needs raw counts, and the input was "
+               "normalized values." if run.normalized_input else
             "Changes in gene expression were tested per group on pseudobulk profiles (raw counts summed per sample; samples "
             f"with fewer than {cs['min_cells']} of the group's cells left out) with PyDESeq2 "
-            f"{versions.get('pydeseq2', '(version not recorded)')} (design {'~ pair + condition' if d.paired_by else '~ condition'}; "
+            f"{versions.get('pydeseq2', '(version not recorded)')} (design "
+            f"{payloads.condition_tools.design_formula(d).replace('~', '~ ').replace('covariate', d.adjust_for or '')}; "
             f"genes with fewer than {cs['min_gene_counts']} counts left out); significant = adjusted p-value below "
-            f"{cs['max_adj_p']:g}.")
+            f"{cs['max_adj_p']:g}."))
     parts.append(f"Random seeds were fixed (PCA, neighbors, Leiden and UMAP: {p.pca.random_state}).")
     return " ".join(parts)
 
@@ -196,10 +258,11 @@ def samples_section(run: AnalysisRun) -> list[str]:
             top[name] = ", ".join(f"{r.group} {100 * r.share:.0f}%" for r in best.itertuples())
     out = ["<h2>Samples</h2><table><tr><th>Sample</th><th>Condition</th><th class='num'>Cells loaded</th>"
            "<th class='num'>Kept after QC</th>" + ("<th>Largest predicted cell types</th>" if top else "") + "</tr>"]
+    left_out = set(run.params.filter.left_out_samples) if status["filter"] == "done" else set()
     for s in samples:
         out.append(f"<tr><td>{_e(s['name'])}</td><td>{_e(s.get('condition') or '–')}</td>"
                    f"<td class='num'>{s['n_cells']:,}</td><td class='num'>"
-                   f"{_count(kept.get(s['name']))}</td>"
+                   f"{'left out' if s['name'] in left_out else _count(kept.get(s['name']))}</td>"
                    + (f"<td>{_e(top.get(s['name'], '–'))}</td>" if top else "") + "</tr>")
     out.append("</table>")
     if top:
@@ -240,6 +303,7 @@ def run_report_html(run: AnalysisRun, dataset_label: str | None) -> str:
     rows = [("File", run.file_name), ("Format", load.get("file_format")),
             ("Fingerprint (SHA-256)", f"<code>{_e(load.get('input_sha256', ''))}</code>"),
             ("Cells × genes as loaded", f"{load['n_cells']:,} × {load['n_genes']:,}" if load else "–"),
+            ("What's in the file", payloads.values_source_text(run) or "not confirmed"),
             ("Species and tissue", payloads.metadata_text(run.metadata) if run.metadata else "not confirmed"),
             ("Confirmed by", {"dataset": "the dataset's metadata", "user": "the analyst"}.get(
                 run.metadata.get("confirmed_by"), "–")),
@@ -272,7 +336,7 @@ def run_report_html(run: AnalysisRun, dataset_label: str | None) -> str:
         db = stage.get("database")
         used = (f"{db['name']} {db['version']}" if db
                 else f"no CELLxGENE Census reference for {run.params.annotation.census.tissue} yet")
-        out.append(f"<h2>Cell types</h2><p class='note'>Predicted from two checks, Census marker genes ({_e(used)}) and "
+        out.append(f"<h2>Cell types</h2><p class='note'>Predicted from two checks, marker genes ({_e(used)}) and "
                    "CellTypist, compared as broad cell types; predictions to review, not confirmed identities. Your "
                    "labels are your own decisions, kept separately.</p>")
         cites = [db["citation"]] if db and db.get("citation") else []

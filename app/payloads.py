@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from scrna_analysis.params import (
+    CensusMarkerParams,
     DEFAULT_N_TOP_GENES,
     DEFAULT_PARAMS,
     LOW_MIXING,
@@ -41,13 +42,18 @@ from scrna_analysis.params import (
     filter_from_dict,
 )
 from scrna_analysis import annotation as annotation_tools
+from scrna_analysis import candidates as candidate_tools
 from scrna_analysis import celltypist_models as celltypist_tools
 from scrna_analysis import census_markers as census_tools
 from scrna_analysis import conditions as condition_tools
 from scrna_analysis import consensus as consensus_tools
+from scrna_analysis import dim_reduction as reduction_tools
+from scrna_analysis import export as export_tools
+from scrna_analysis import input_values as input_values_tools
 from scrna_analysis import integration as integration_tools
 from scrna_analysis import load_data as load_tools
 from scrna_analysis import marker_db as marker_db_tools
+from scrna_analysis import marker_sources as marker_source_tools
 from scrna_analysis import markers as marker_tools
 from scrna_analysis import qc as qc_tools
 from scrna_analysis import review as review_tools
@@ -108,6 +114,8 @@ def workflow_payload(run: AnalysisRun, notice: dict[str, Any] | None = None,
             "n_cells": load["n_cells"] if load else None,
             "n_genes": load["n_genes"] if load else None,
             "fingerprint": load["input_sha256"][:12] if load else None,
+            # The values analyzed, in words ("Raw counts"), or None until there is an answer.
+            "values_text": values_text(run.values_choice) if load and run.values_choice else None,
             "metadata": metadata_payload(run) if load else None,
             "samples": samples_payload(run) if load else None,
         },
@@ -140,6 +148,8 @@ def export_payload(run: AnalysisRun) -> dict[str, Any]:
         "reviewed": bool(run.review),
         "h5ad_name": export_file_name(run.file_name, "analyzed", "h5ad"),
         "report_name": export_file_name(run.file_name, "run report", "html"),
+        # "What's in the file": each part of the .h5ad in words (empty until it can be downloaded).
+        "contents": export_tools.contents(run) if available else [],
     }
 
 
@@ -179,11 +189,13 @@ def _step(run: AnalysisRun, number: int, key: str, title: str, stages: tuple[str
         # Later steps can't be opened until the data is loaded and its metadata confirmed.
         "locked": number > 1 and (status["load"] != "done" or unconfirmed),
         # What the step is waiting for, shown instead of its status (sidebar).
-        "waiting": "Confirm species and tissue" if key == "data_overview" and unconfirmed else None,
+        "waiting": "Confirm your data" if key == "data_overview" and unconfirmed else None,
+        # Quality Control with normalized values: run automatically, nothing filtered (shown as skipped).
+        "skipped": key == "quality_control" and run.normalized_input,
     }
 
 
-CONFIRM_FIRST = "Confirm the species and tissue on Data Overview first."
+CONFIRM_FIRST = "Confirm your data on Data Overview first."
 
 
 def needs_confirmation(run: AnalysisRun) -> bool:
@@ -223,7 +235,8 @@ def _confirmation(run: AnalysisRun, key: str) -> str | None:
         s = run.stage_result("load").summary
         about = f" ({metadata_text(run.metadata)})" if run.metadata else ""
         samples = f" in {len(s['samples'])} samples" if s.get("samples") else ""
-        return (f"Data loaded: {s['n_cells']:,} cells × {s['n_genes']:,} genes of raw counts{samples}{about}. "
+        kind = values_text(run.values_choice).lower() if run.values_choice else "values"
+        return (f"Data loaded: {s['n_cells']:,} cells × {s['n_genes']:,} genes, {kind}{samples}{about}. "
                 "Ready for Quality Control.")
     if key == "quality_control":
         return _filter_confirmation(run.stage_result("filter").summary)
@@ -243,7 +256,11 @@ def _confirmation(run: AnalysisRun, key: str) -> str | None:
             ct = s.get("celltypist") or {}
             opinion = (" CellTypist's answer is shown for each cluster for you to review." if ct.get("clusters")
                        else " Review the clusters with their marker genes.")
-            return (f"Cell Type Annotation done: there's no CELLxGENE Census reference for {tissue.lower()} yet, "
+            installed = {x["key"] for x in marker_source_tools.literature_status(run.cellguide_dir, run.cellmarker_dir)
+                         if x["available"]}
+            either = (" or literature marker list"
+                      if installed & set(run.params.annotation.markers.literature) else "")
+            return (f"Cell Type Annotation done: there's no CELLxGENE Census reference{either} for {tissue.lower()} yet, "
                     f"so the marker check didn't run.{opinion}")
         sources = s["database"]["name"] + (" and CellTypist" if (s.get("celltypist") or {}).get("clusters") else "")
         return (f"Cell types predicted from {sources}: {len(clusters) - unknown} of {len(clusters)} clusters named, "
@@ -262,6 +279,9 @@ def _confirmation(run: AnalysisRun, key: str) -> str | None:
 
 
 def _filter_confirmation(s: dict) -> str:
+    if s.get("skipped"):
+        return ("Quality Control skipped: your values are already normalized, so no cells or genes were filtered. "
+                "Genes per cell is shown for information.")
     return (f"Filtering applied: kept {s['n_cells_kept']:,} of {s['n_cells_before']:,} cells and "
             f"{s['n_genes_kept']:,} of {s['n_genes_before']:,} genes.")
 
@@ -284,7 +304,10 @@ def _summary(run: AnalysisRun, key: str) -> str:
     if key == "data_overview":
         s = result("load").summary
         samples = f" · {len(s['samples'])} samples" if s.get("samples") else ""
-        return f"{s['n_cells']:,} cells × {s['n_genes']:,} genes · raw counts{samples}"
+        kind = f" · {values_text(run.values_choice).lower()}" if run.values_choice else ""
+        return f"{s['n_cells']:,} cells × {s['n_genes']:,} genes{kind}{samples}"
+    if key == "quality_control" and result("filter").summary.get("skipped"):
+        return "Skipped: normalized values (nothing filtered)"
     if key == "quality_control":
         s = result("filter").summary
         removed_cells = s["n_cells_before"] - s["n_cells_kept"]
@@ -333,14 +356,22 @@ def settings_record(run: AnalysisRun) -> list[dict[str, str]]:
     batch = ([{"label": "Batch correction",
                "value": f"Harmony by {p.integration.batch_key}" if p.integration.method == "harmony" else "off"}]
              if run.samples else [])  # only with several samples
-    return [
+    values = values_source_text(run)
+    quality = ([{"label": "Quality Control", "value": "skipped (normalized values; nothing filtered)"}]
+               if run.normalized_input else [
         {"label": "Mitochondrial gene prefix", "value": p.qc.mito_prefix},
         {"label": "Min genes per cell", "value": f"{f.min_genes:,} (inclusive)"},
         {"label": "Min cells per gene", "value": f"{f.min_cells:,} (inclusive)"},
         {"label": "Max genes per cell",
          "value": "no limit" if f.max_n_genes_by_counts is None else f"< {f.max_n_genes_by_counts:,}"},
         {"label": "Max % mitochondrial",
-         "value": "no limit" if f.max_pct_counts_mt is None else f"< {f.max_pct_counts_mt:g}%"},
+         "value": "no limit" if f.max_pct_counts_mt is None else f"< {f.max_pct_counts_mt:g}%"}])
+    left_out = ([{"label": "Samples left out", "value": ", ".join(f.left_out_samples)}]
+                if f.left_out_samples and not run.normalized_input else [])
+    return [
+        *([{"label": "What's in the file", "value": values}] if values else []),
+        *quality,
+        *left_out,
         {"label": "Principal components", "value": f"{p.pca.n_comps} computed, {p.neighbors.n_pcs} used"},
         {"label": "Neighbors per cell", "value": str(p.neighbors.n_neighbors)},
         *batch,
@@ -373,11 +404,17 @@ def run_log(run: AnalysisRun) -> list[dict[str, Any]]:
 def _log_text(stage: str, s: dict) -> str:
     if stage == "load":
         return f"{s['n_cells']:,} cells × {s['n_genes']:,} genes" + (f" · {len(s['samples'])} samples" if s.get("samples") else "")
+    if stage == "qc_metrics" and s.get("skipped"):
+        return "Skipped: normalized values · genes per cell counted for information"
+    if stage == "filter" and s.get("skipped"):
+        return f"Skipped: nothing filtered · {s['n_cells_kept']:,} cells × {s['n_genes_kept']:,} genes"
     if stage == "qc_metrics":
         text = f"{s['n_mito_genes']} mitochondrial genes found"
         return text + (" · % mitochondrial filter switched off" if s.get("mito_filter_switched_off") else "")
     if stage == "filter":
-        return f"{s['n_cells_kept']:,} cells × {s['n_genes_kept']:,} genes kept"
+        left = s.get("left_out_samples")
+        return (f"{s['n_cells_kept']:,} cells × {s['n_genes_kept']:,} genes kept"
+                + (f" · left out: {', '.join(left)}" if left else ""))
     if stage == "preprocess":
         return f"{s['n_hvg']:,} highly variable genes · regression {'on' if s['regressed'] else 'off'}"
     if stage == "reduce_dimensions":
@@ -395,7 +432,8 @@ def _log_text(stage: str, s: dict) -> str:
         final = f" · {named} of {len(s['final'])} clusters named" if s.get("final") else ""
         return f"{sum(s['label_counts'].values()):,} cells annotated · {source}{final}"
     if stage == "metadata":
-        return f"Species and tissue confirmed: {metadata_text(s)}"
+        values = f" · {values_text(s['values'])}" if s.get("values") else ""
+        return f"Species and tissue confirmed: {metadata_text(s)}{values}"
     if stage == "compare_conditions":
         paired = f", paired by {s['paired_by']}" if s.get("paired_by") else ""
         return (f"{s['test']} vs {s['reference']}{paired} · {s['n_groups_changed']} of {s['n_groups']} groups changed in "
@@ -423,6 +461,8 @@ REMOVAL_STEPS = {
     "cells: max_n_genes_by_counts": ("cells", "Too many genes (possible doublets)"),
     "cells: max_pct_counts_mt": ("cells", "Too high % mitochondrial"),
 }
+LEFT_OUT_REASON = "Sample left out"  # the row for whole samples left out (shown only when any are)
+STEP_LABELS = {"cells: left_out": ("cells", LEFT_OUT_REASON), **REMOVAL_STEPS}  # every step a preview can report
 
 
 def filter_params_from_browser(values: dict[str, Any] | None, current: FilterParams) -> FilterParams:
@@ -442,6 +482,9 @@ def filter_params_from_browser(values: dict[str, Any] | None, current: FilterPar
                 None if box.get("max_mt_off") else _number(box, "max_mt", f"Max % mitochondrial{where}", whole=False))
 
     min_genes, max_genes, max_mt = limits(values)
+    left_out = values.get("left_out") or []
+    if not isinstance(left_out, (list, tuple)):
+        raise InputError("The samples to leave out are missing.")
     sample_limits = ()
     if values.get("per_sample"):
         boxes = values.get("samples") or []
@@ -454,6 +497,7 @@ def filter_params_from_browser(values: dict[str, Any] | None, current: FilterPar
         max_n_genes_by_counts=max_genes,
         max_pct_counts_mt=max_mt,
         sample_limits=sample_limits,
+        left_out_samples=tuple(str(s) for s in left_out),
     )
 
 
@@ -514,8 +558,11 @@ def mito_check_payload(run: AnalysisRun, prefix: str | None) -> dict[str, Any] |
 
 
 def qc_payload(run: AnalysisRun) -> dict[str, Any]:
-    """Everything the Quality Control page shows, except the live filter preview."""
+    """Everything the Quality Control page shows, except the live filter preview. For normalized
+    values (`normalized` is set), only genes per cell, for information."""
     status = run.status()
+    if run.normalized_input:
+        return normalized_qc_payload(run)
     payload: dict[str, Any] = {
         "settings": qc_settings(run),
         "metrics_done": status["qc_metrics"] == "done",
@@ -557,6 +604,32 @@ def qc_payload(run: AnalysisRun) -> dict[str, Any]:
     return payload
 
 
+def normalized_qc_payload(run: AnalysisRun) -> dict[str, Any]:
+    """Quality Control for normalized values: genes per cell of every cell (and its sample), the
+    median overall and per sample. Nothing is filtered or suggested."""
+    status = run.status()
+    payload: dict[str, Any] = {"normalized": True, "values_text": values_text(run.values_choice),
+                               "metrics_done": status["qc_metrics"] == "done", "filter_status":
+                               {"done": "done", "needs re-running": "needs_rerun"}.get(status["filter"], "not_run"),
+                               "can_run": status["load"] == "done" and not needs_confirmation(run), "genes": None}
+    if not payload["metrics_done"]:
+        return payload
+    adata = run.result("qc_metrics")
+    genes = adata.obs["n_genes_by_counts"].astype(int)
+    samples = qc_tools.sample_names(adata)
+    payload["genes"] = {
+        "n_genes": genes.tolist(),
+        "sample": [samples.index(str(s)) for s in adata.obs[load_tools.SAMPLE_KEY]] if samples else None,
+        "samples": samples,
+        "median": float(genes.median()),
+        "median_by_sample": ({s: float(genes[adata.obs[load_tools.SAMPLE_KEY].astype(str) == s].median())
+                              for s in samples} if samples else {}),
+        "n_cells": int(adata.n_obs),
+        "n_genes_total": int(adata.n_vars),
+    }
+    return payload
+
+
 def suggest_params_from_browser(values: dict[str, Any] | None, current: SuggestionParams | None) -> SuggestionParams:
     """The "MADs" boxes under More settings -> suggestion settings. Raises `InputError`."""
     base = current or SuggestionParams()
@@ -579,7 +652,7 @@ def suggestion_payload(run: AnalysisRun, values: dict[str, Any] | None) -> dict[
         return {"suggested": None, "details": None, "suggest_settings": None, "problem": str(problem)}
     settings = {"n_mads_genes": sp.n_mads_genes, "n_mads_mito": sp.n_mads_mito, "min_cells": sp.min_cells,
                 "per_sample": sp.per_sample}
-    if run.status()["qc_metrics"] == "not run":
+    if run.status()["qc_metrics"] == "not run" or run.normalized_input:  # normalized values: nothing is suggested
         return {"suggested": None, "details": None, "suggest_settings": settings, "problem": None}
     suggestion = run.suggest_filter(sp)
     return {"suggested": asdict(suggestion.filter), "details": suggestion.details,
@@ -590,7 +663,7 @@ def preview_payload(run: AnalysisRun, values: dict[str, Any] | None,
                     suggest_values: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """What the filter boxes would keep, computed without changing anything (None before QC).
     Compared with what the suggested thresholds (for the MADs in `suggest_values`) would keep."""
-    if run.status()["qc_metrics"] != "done":
+    if run.status()["qc_metrics"] != "done" or run.normalized_input:
         return None
     try:
         params = filter_params_from_browser(values, run.params.filter)
@@ -618,7 +691,7 @@ def preview_payload(run: AnalysisRun, values: dict[str, Any] | None,
         "suggested": {"n_cells_kept": suggested.n_cells_kept, "n_genes_kept": suggested.n_genes_kept},
         "filters": filter_table(params, preview, suggested_params, suggested),
         "removed_steps": [
-            {"what": REMOVAL_STEPS[key][0], "reason": REMOVAL_STEPS[key][1], "removed": removed}
+            {"what": STEP_LABELS[key][0], "reason": STEP_LABELS[key][1], "removed": removed}
             for key, removed in preview.removed_in_order.items()
         ],
         # The cells these settings remove, by barcode, each with the filters it fails.
@@ -771,6 +844,12 @@ def preprocess_payload(run: AnalysisRun) -> dict[str, Any]:
         "settings": {"current": preprocess_settings(run.params), "reference": preprocess_settings(DEFAULT_PARAMS)},
         "fixed": {"hvg_flavor": run.params.hvg.flavor, "regress_keys": list(run.params.regress_out.keys)},
         "n_samples": len(run.samples),  # 0 for a single dataset: the per-sample choice isn't shown
+        # Normalized input: no normalization or regression settings; {"logged", "text"} (None for raw counts).
+        "normalized": ({"logged": bool(run.values_choice["logged"]),
+                        "text": ("Using your normalized values, already log-transformed: they aren't normalized again."
+                                 if run.values_choice["logged"] else
+                                 "Using your normalized values: they aren't normalized again, only log-transformed.")}
+                       if run.normalized_input else None),
         "will_clear": _will_clear(run, "preprocess"),
         "results": None,
     }
@@ -803,6 +882,8 @@ def _preprocess_confirmation(result) -> str:
     target = s.get("target_sum")
     norm = (f"normalized to {_whole(target):,} counts per cell" + (" (the median)" if s.get("target_is_median") else "")
             if target is not None else "normalized")
+    if s.get("already_normalized"):
+        norm = "used your normalized values" + (", log-transformed" if s.get("log_applied") else " (already log-transformed)")
     how = "the most variable" if p["hvg"].get("n_top_genes") is not None else "by the cut-offs"
     if s.get("hvg_per_sample"):
         how += ", picked within each sample"
@@ -886,6 +967,8 @@ def reduction_payload(run: AnalysisRun) -> dict[str, Any]:
     adata, (pcs, graph, _, _) = result.adata, result.details
     obs, umap = adata.obs, adata.obsm["X_umap"]
     payload["results"] = {
+        # "Top genes per PC": each of the first PCS_SHOWN PCs' genes with the largest weights at either end.
+        "top_genes": reduction_tools.top_genes_per_pc(adata, TOP_GENES_PER_SIDE, PCS_SHOWN),
         "variance_ratio": list(pcs.variance_ratio),
         "total_variance_ratio": pcs.total_variance_ratio,
         "n_pcs_used": graph.n_pcs,
@@ -896,7 +979,7 @@ def reduction_payload(run: AnalysisRun) -> dict[str, Any]:
         "cells": {
             "barcode": obs.index.astype(str).tolist(),
             "n_genes": obs["n_genes_by_counts"].astype(int).tolist(),
-            "total_counts": _floats(obs["total_counts"]),
+            "total_counts": _floats(obs["total_counts"]) if "total_counts" in obs else None,  # None: normalized input
             "pct_mt": _floats(obs["pct_counts_mt"]) if "pct_counts_mt" in obs else None,
         },
     }
@@ -979,7 +1062,7 @@ def cluster_payload(run: AnalysisRun) -> dict[str, Any]:
         "cells": {
             "barcode": obs.index.astype(str).tolist(),
             "n_genes": obs["n_genes_by_counts"].astype(int).tolist(),
-            "total_counts": _floats(obs["total_counts"]),
+            "total_counts": _floats(obs["total_counts"]) if "total_counts" in obs else None,  # None: normalized input
             "pct_mt": _floats(obs["pct_counts_mt"]) if "pct_counts_mt" in obs else None,
         },
     }
@@ -1011,6 +1094,9 @@ TOP_MARKERS_SENT = 50  # top genes per cluster sent to the page (the page shows 
 DOTPLOT_GENES_PER_CLUSTER = 3
 HEATMAP_GENE_OPTIONS = (3, 5, 10)  # top genes per cluster the heatmap offers
 HEATMAP_GENES_DEFAULT = 5  # the app's own choice (analyst, 2026-10-29): fits one screen for 8-16 clusters
+# "Top genes per PC" on Dimensionality Reduction (display only; analyst, 2026-12-01).
+TOP_GENES_PER_SIDE = 10  # genes shown at each end of a PC
+PCS_SHOWN = 20  # PCs to choose from
 
 
 def marker_settings(params: AnalysisParams) -> dict[str, Any]:
@@ -1101,6 +1187,9 @@ def annotation_settings(params: AnalysisParams) -> dict[str, Any]:
     m, t, c = params.annotation.markers, params.annotation.test, params.annotation.census
     return {"species": m.species, "census_tissue": c.tissue,
             "celltypist_model": params.annotation.celltypist.model,
+            "literature": list(m.literature),  # literature marker lists merged with Census ([] = Census only)
+            "clean_literature": m.clean_literature, "literature_genes_only": m.literature_genes_only,
+            "shared_type_on_tie": t.shared_type_on_tie,
             "top_n_genes": t.top_n_genes, "max_adj_p": t.max_adj_p, "min_overlap": t.min_overlap,
             "ambiguity_fold": t.ambiguity_fold}
 
@@ -1127,7 +1216,14 @@ def annotation_params_from_browser(values: dict[str, Any] | None, current: Analy
         offered = {c["model"] for c in celltypist_tools.model_choices(a.markers.species)}
         if model not in offered:
             raise InputError("Choose one of the CellTypist models offered, or none.")
-    return (replace(a, test=replace(a.test, **_annotation_checks(values)),
+    # The marker check's references (Census + CellGuide, cleaned) are fixed, not set from the page (analyst,
+    # 2026-12-02); only the checks, including the shared-type rule, and the CellTypist model are.
+    def flag(key: str, current: bool) -> bool:  # the page sends true/false (or "on"/"")
+        value = values.get(key, current)
+        return value in (True, "true", "on", "1", 1)
+
+    return (replace(a, test=replace(a.test, **_annotation_checks(values),
+                                    shared_type_on_tie=flag("shared_type_on_tie", a.test.shared_type_on_tie)),
                     celltypist=replace(a.celltypist, model=model)),)
 
 
@@ -1142,10 +1238,75 @@ DEV_STAGE_LABELS = {"adult": "Adult", "developing": "Developing (embryo or fetus
 
 
 def metadata_text(m: dict[str, Any]) -> str:
-    """"Human · Blood" (+ " · Developing (embryo or fetus)" when a stage is given), in words."""
+    """"Human · Blood" (+ " · Developing (embryo or fetus)" when a stage is given), in words.
+    What's in the file is shown separately (`values_text`)."""
     species = SPECIES_LABELS.get(m.get("species"), m.get("species") or "species not set")
     text = f"{species} · {tissue_label(m['tissue'])}" if m.get("tissue") else species
     return f"{text} · {DEV_STAGE_LABELS[m['stage']]}" if m.get("stage") in DEV_STAGE_LABELS else text
+
+
+VALUES_TEXT = {"raw": "Raw counts", "normalized": "Normalized values"}
+
+
+def values_text(choice: dict[str, Any]) -> str:
+    """What's in the file, in words: "Raw counts", "Normalized values (log-transformed)", …"""
+    text = VALUES_TEXT[choice["values"]]
+    if choice["values"] == input_values_tools.NORM:
+        text += " (log-transformed)" if choice.get("logged") else " (not log-transformed)"
+    return text
+
+
+def values_source_text(run: AnalysisRun) -> str | None:
+    """What was analyzed and, when not the main matrix, where it came from, e.g. "Raw counts, from the
+    file's "raw" part (log undone)"; None before there is an answer."""
+    choice = run.values_choice
+    if choice is None:
+        return None
+    text = values_text(choice)
+    if choice["where"] != input_values_tools.MAIN:
+        sources = run.stage_result("load").summary["values"]["sources"] if run.status()["load"] == "done" else []
+        label = next((s["label"] for s in sources if s["where"] == choice["where"]), choice["where"])
+        text += f", from {label[:1].lower() + label[1:] if label.startswith('The') else label}"
+    if choice["values"] == input_values_tools.RAW and choice.get("kind") == input_values_tools.LOG_COUNTS:
+        text += " (log undone)"
+    return text
+
+
+def _kind_detail(source: dict[str, Any]) -> str:
+    """What the numbers show, in words, e.g. "Log-normalized values: each cell adds up to 10,000"."""
+    text = input_values_tools.KIND_TEXT[source["kind"]]
+    if source.get("target_total"):
+        text += f": each cell adds up to {source['target_total']:,.0f}"
+    elif source["kind"] == input_values_tools.LOG_COUNTS:
+        text += ": undoing the log gives whole numbers, so the raw counts are restored exactly"
+    elif source["kind"] == input_values_tools.UNCLEAR:
+        text += ": cells don't add up to the same total, so whether they are logged can't be told"
+    elif source["kind"] == input_values_tools.SCALED:
+        text += ": has negative numbers, so it can't be analyzed"
+    return text
+
+
+def values_payload(run: AnalysisRun) -> dict[str, Any] | None:
+    """Confirm your data's "What's in the file?": each matrix in the file (where, label, kind, genes,
+    what the numbers show, usable, gives raw counts), the suggestion and the current answer."""
+    if run.status()["load"] != "done":
+        return None
+    v = run.stage_result("load").summary["values"]
+    sources = [{"where": x["where"], "label": x["label"], "kind": x["kind"], "n_genes": x["n_genes"],
+                "detail": _kind_detail(x), "usable": x["kind"] != input_values_tools.SCALED,
+                "gives_raw_counts": x["kind"] in (input_values_tools.RAW_COUNTS, input_values_tools.LOG_COUNTS),
+                "logged": input_values_tools.logged_from_kind(x["kind"])} for x in v["sources"]]
+    suggested = next(x for x in sources if x["where"] == v["suggested"])
+    choice = run.values_choice
+    return {
+        "sources": sources,
+        "suggested": v["suggested"],
+        "suggested_values": "raw" if suggested["gives_raw_counts"] else "normalized",
+        "current": {k: choice[k] for k in ("values", "where", "logged")} if choice else None,
+        "text": values_text(choice) if choice else None,
+        "notes": v["notes"],
+        "kind_by_sample": {k: input_values_tools.KIND_TEXT[x] for k, x in v.get("kind_by_sample", {}).items()},
+    }
 
 
 def tissue_label(tissue: str | None) -> str | None:
@@ -1164,7 +1325,8 @@ def samples_payload(run: AnalysisRun) -> dict[str, Any]:
         added = {load_tools.SAMPLE_KEY, load_tools.CONDITION_KEY} if columns else set()
         choices = [c for c in load_tools.sample_column_choices(loaded) if c["column"] not in added]
     return {
-        "list": [{"name": s["name"], "condition": s.get("condition"), "n_cells": s["n_cells"], "file": s.get("file")}
+        "list": [{"name": s["name"], "condition": s.get("condition"), "donor": s.get("donor"), "batch": s.get("batch"),
+                  "n_cells": s["n_cells"], "file": s.get("file")}
                  for s in run.samples],
         "from_files": from_files,
         "sample_column": columns.get("sample"),
@@ -1184,14 +1346,17 @@ def sample_files_from_browser(values: dict[str, Any] | None, files: list[dict] |
     for file, d in zip(files, details):
         if not isinstance(d, dict):
             raise InputError("Each sample needs a name.")
-        condition = d.get("condition")
+        condition, donor, batch = d.get("condition"), d.get("donor"), d.get("batch")
         out.append(load_tools.SampleFile(path=file["datapath"], name=str(d.get("name") or ""),
-                                         file_name=file["name"], condition=str(condition) if condition else None))
+                                         file_name=file["name"], condition=str(condition) if condition else None,
+                                         donor=str(donor) if donor else None, batch=str(batch) if batch else None))
     return out
 
 
-def metadata_from_browser(values: dict[str, Any] | None) -> tuple[str, str | None, str | None, str | None]:
-    """The Confirm section's values -> (species, Census tissue, about, stage). Raises `InputError`."""
+def metadata_from_browser(values: dict[str, Any] | None) -> tuple[str, str | None, str | None, str | None,
+                                                                 dict[str, Any]]:
+    """The Confirm section's values -> (species, Census tissue, about, stage, what's in the file as
+    {values, where, logged} plus "genes_in" for text tables). Raises `InputError`."""
     values = values or {}
     species = values.get("species")
     if species not in SPECIES_LABELS:
@@ -1207,7 +1372,25 @@ def metadata_from_browser(values: dict[str, Any] | None) -> tuple[str, str | Non
     stage = values.get("stage") or None
     if stage is not None and stage not in DEV_STAGE_LABELS:
         raise InputError("Choose adult or developing for the stage, or leave it empty.")
-    return species, tissue, about, stage
+    kind = values.get("values")
+    if kind not in input_values_tools.CHOICES:
+        raise InputError("Choose what's in the file: raw counts or normalized values.")
+    where = values.get("where") or None
+    logged = values.get("logged")
+    if where is not None and not isinstance(where, str):
+        raise InputError("Choose which values in the file to use.")
+    if logged is not None and not isinstance(logged, bool):
+        raise InputError("Say whether the values are already log-transformed.")
+    genes_in = values.get("genes_in") or None  # text tables only: "rows" / "columns" (several samples: per sample)
+    if isinstance(genes_in, dict):
+        genes_in = {str(k): v for k, v in genes_in.items() if v}
+        if any(v not in ("rows", "columns") for v in genes_in.values()):
+            raise InputError("Say whether genes are in the rows or the columns of each table.")
+        genes_in = genes_in or None
+    elif genes_in is not None and genes_in not in ("rows", "columns"):
+        raise InputError("Say whether genes are in the rows or the columns of your table.")
+    answer = {"values": kind, "where": where, "logged": logged}
+    return species, tissue, about, stage, {**answer, **({"genes_in": genes_in} if genes_in else {})}
 
 
 def _species_label(species: str) -> str:
@@ -1273,7 +1456,25 @@ def metadata_payload(run: AnalysisRun) -> dict[str, Any]:
         "mito_prefix": top,
         "mismatch": _species_mismatch(m.get("species"), clues),
         "max_about_length": MAX_ABOUT_LENGTH,
+        "values": values_payload(run),
+        "table": table_payload(run),
     }
+
+
+def table_payload(run: AnalysisRun) -> dict[str, Any] | None:
+    """Text tables: how the table was read (None for other formats). `detected` is the layout the
+    names show (None: the user must say); `current` is the layout in use; `confirmed` the user's answer."""
+    table = run.stage_result("load").summary.get("table")
+    if table is None:
+        return None
+    confirmed = run.metadata.get("genes_in")
+    if "by_sample" in table:  # several samples: one entry per table, asked per file
+        confirmed = confirmed if isinstance(confirmed, dict) else {}
+        return {"by_sample": [{"sample": name, "detected": t["detected"], "reason": t["reason"], "current": t["genes_in"],
+                               "confirmed": confirmed.get(name), "annotation_columns": t["annotation_columns"]}
+                              for name, t in table["by_sample"].items()]}
+    return {"detected": table["detected"], "reason": table["reason"], "current": table["genes_in"],
+            "confirmed": confirmed, "annotation_columns": table["annotation_columns"]}
 
 
 def census_tissue_options(run: AnalysisRun) -> dict[str, list[dict[str, Any]]]:
@@ -1299,6 +1500,8 @@ def annotation_payload(run: AnalysisRun) -> dict[str, Any]:
                      "confirmed_by": run.metadata.get("confirmed_by"),
                      "has_markers": m.species in marker_db_tools.SPECIES},
         "census": census_reference_info(run),
+        # The literature marker lists that can be merged with Census (whether each is downloaded).
+        "literature": marker_source_tools.literature_status(run.cellguide_dir, run.cellmarker_dir),
         "celltypist": celltypist_info(run),
         "selection": {"min_markers": m.min_markers},
         "unresolved_label": annotation_tools.UNRESOLVED,
@@ -1331,7 +1534,16 @@ def annotation_payload(run: AnalysisRun) -> dict[str, Any]:
         "settings": annotation_settings(run.params),
         # The marker check's reference (CELLxGENE Census), or None when there's none for this tissue yet.
         "database": ({"name": db["name"], "version": db["version"], "tissue": tissue_label(tissue),
-                      "citation": db.get("citation")} if db else None),
+                      "citation": db.get("citation"),
+                      # The sources merged (Census and/or literature lists); one entry when Census is used alone.
+                      "sources": [x["name"] for x in db.get("sources", [db])],
+                      "literature_only": bool(db.get("literature_only")),
+                      "added_from_literature": (db.get("merge") or {}).get("added_from_literature", [])}
+                     if db else None),
+        # For the best candidates: each matching gene's sources, and the broader type a borrowed list came from.
+        "gene_sources": gene_sources(result.details.get("merged"), match, summary),
+        # Compare the candidates (evidence only): for clusters the checks don't settle.
+        "compare": compare_candidates(run, result),
         "no_reference": bool(result.summary.get("no_reference")),
         "n_cell_types_tested": result.summary["n_cell_types_tested"],
         "n_cell_types_not_tested": len(summary.skipped_cell_types),
@@ -1367,7 +1579,7 @@ def annotation_payload(run: AnalysisRun) -> dict[str, Any]:
         "cells": {
             "barcode": obs.index.astype(str).tolist(),
             "n_genes": obs["n_genes_by_counts"].astype(int).tolist(),
-            "total_counts": _floats(obs["total_counts"]),
+            "total_counts": _floats(obs["total_counts"]) if "total_counts" in obs else None,  # None: normalized input
             "pct_mt": _floats(obs["pct_counts_mt"]) if "pct_counts_mt" in obs else None,
         },
     }
@@ -1391,6 +1603,58 @@ def top_genes(adata, marker_sets=None, n: int = TOP_GENES_SHOWN) -> dict[str, li
                           "marker_of": marker_of.get(str(r.gene), [])}
                          for r in rows.itertuples(index=False)]
             for group, rows in table.groupby("group", sort=False)}
+
+
+COMPARE_GROUPS = ("disagree", "one_check", "no_suggestion")  # review groups that get "Compare the candidates"
+COMPARE_STATUSES = ("ambiguous", "shared_type")  # …and marker-check ties, whatever the group
+
+
+def compare_candidates(run: AnalysisRun, result) -> dict[str, dict[str, Any]]:
+    """Cluster -> "Compare the candidates" (`candidates.compare`), for clusters whose checks disagree, where
+    only one check answers or neither does, or where the marker check tied. Evidence only."""
+    from scrna_analysis.pipeline import _cell_ontology
+    summary, final = result.details["summary"], result.details["final"]
+    if summary.tests.empty and not result.details.get("celltypist"):
+        return {}
+    a = run.params.annotation
+    ontology = _cell_ontology(str(run.ontology_path))
+    literature = None
+    installed = {x["key"] for x in marker_source_tools.literature_status(run.cellguide_dir, run.cellmarker_dir)
+                 if x["available"]}
+    if "cellguide" in installed:
+        literature = marker_source_tools.load_literature(["cellguide"], run.cellguide_dir, run.cellmarker_dir,
+                                                         run.ontology_path)[0][0]
+    excluded = CensusMarkerParams().excluded_genes
+    match = result.details.get("match")
+    use_raw = run.params.markers.use_raw and result.adata.raw is not None
+    groups = {r["cluster"]: r for r in final_rows(final, summary.clusters)}
+    out = {}
+    for row in records(summary.clusters):
+        cluster = str(row["cluster"])
+        f = groups.get(cluster) or groups.get(row["cluster"])
+        if f is None or (f["review_group"] not in COMPARE_GROUPS and row["status"] not in COMPARE_STATUSES):
+            continue
+        cands = candidate_tools.candidates_for(row, f, result.details.get("terms", {}), ontology)
+        if not cands:
+            continue
+        out[cluster] = candidate_tools.compare(
+            result.adata, cluster, summary.groupby, cands, literature, a.census.tissue or "", ontology,
+            match.sets if match else None, a.test.top_n_genes, use_raw, excluded)
+    return out
+
+
+def gene_sources(merged: pd.DataFrame | None, match, summary) -> dict[str, dict[str, dict[str, Any]]]:
+    """Cell type -> gene (as named in the data) -> {"sources": [...], "via": broader type or ""}, for the cell
+    types shown as candidates. Empty when Census was used alone (every gene's source is Census)."""
+    if merged is None or match is None or summary.tests.empty:
+        return {}
+    shown = set(summary.clusters["best_candidate"].dropna()) | {
+        c["cell_type"] for rows in _candidates(summary).values() for c in rows}
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for cell_type, rows in merged[merged["cell_type"].isin(shown)].groupby("cell_type"):
+        by_key = {r.gene.upper(): {"sources": r.sources.split("; "), "via": r.via} for r in rows.itertuples()}
+        out[cell_type] = {g: by_key[g.upper()] for g in match.sets.get(cell_type, ()) if g.upper() in by_key}
+    return out
 
 
 def _candidates(summary) -> dict[str, list[dict[str, Any]]]:
@@ -1480,7 +1744,7 @@ def final_reason(row, marker_row=None) -> str:
     return f"Neither check is confident. The marker check: {marker}; CellTypist {_celltypist_why(row, pct)}."
 
 
-STATUS_WORDS = {"too_few_markers": "too few matching markers", "not_significant": "not significant",
+STATUS_WORDS = {"shared_type": "the type its tied candidates share", "too_few_markers": "too few matching markers", "not_significant": "not significant",
                 "ambiguous": "ambiguous", "no_reference": "no reference for this tissue yet", "confident": "confident"}
 
 
@@ -1613,7 +1877,7 @@ def explore_payload(run: AnalysisRun) -> dict[str, Any]:
         "cells": {
             "barcode": obs.index.astype(str).tolist(),
             "n_genes": obs["n_genes_by_counts"].astype(int).tolist(),
-            "total_counts": _floats(obs["total_counts"]),
+            "total_counts": _floats(obs["total_counts"]) if "total_counts" in obs else None,  # None: normalized input
             "pct_mt": _floats(obs["pct_counts_mt"]) if "pct_counts_mt" in obs else None,
         },
         "genes": sorted(map(str, raw.var_names)),  # for the gene search
@@ -1729,6 +1993,11 @@ def filter_table(params: FilterParams, preview, suggested_params: FilterParams, 
     suggested setting and what that removes. A filter switched off has setting None and
     removes None (it is not run)."""
     rows = []
+    if params.left_out_samples:  # whole samples left out: removed first
+        rows.append({"key": "left_out_samples", "what": "cells", "reason": LEFT_OUT_REASON,
+                     "setting": len(params.left_out_samples), "suggested_setting": 0,
+                     "removed": preview.removed_in_order.get("cells: left_out"), "suggested_removed": None,
+                     "differs": True, "samples": list(params.left_out_samples)})
     for key, (what, reason) in REMOVAL_STEPS.items():
         name = key.split(": ")[1]  # "cells: max_pct_counts_mt" -> "max_pct_counts_mt"
         setting, suggested_setting = getattr(params, name), getattr(suggested_params, name)
@@ -1776,9 +2045,8 @@ REFERENCE_HINTS = ("ctrl", "control", "untreated", "unstim", "unstimulated", "ba
 def conditions_available(run: AnalysisRun) -> dict[str, Any]:
     """For the sidebar: whether Compare Conditions is shown (several samples), whether it can open,
     and why not."""
-    samples = run.samples
-    visible = len(samples) > 1
-    named = {s["condition"] for s in samples if s.get("condition")}
+    visible = len(run.samples) > 1
+    named = {s["condition"] for s in run.samples_in_analysis if s.get("condition")}
     if not visible:
         reason = None
     elif len(named) < 2:
@@ -1802,7 +2070,7 @@ def suggest_conditions(names: list[str]) -> tuple[str | None, str | None]:
 
 def condition_settings(params: ConditionParams) -> dict[str, Any]:
     return {"reference": params.reference, "test": params.test, "group_by": params.group_by,
-            "paired_by": params.paired_by, "min_cells": params.min_cells,
+            "paired_by": params.paired_by, "adjust_for": params.adjust_for, "min_cells": params.min_cells,
             "min_gene_counts": params.min_gene_counts, "max_adj_p": params.max_adj_p}
 
 
@@ -1823,6 +2091,7 @@ def condition_params_from_browser(values: dict[str, Any] | None,
         raise InputError("'Max adjusted p-value' must be smaller than 1.")
     params = replace(p, reference=str(reference), test=str(test), group_by=group_by,
                      paired_by=values.get("paired_by") or None,
+                     adjust_for=values.get("adjust_for") or None,
                      min_cells=_number(values, "min_cells", "Min cells per sample", whole=True, minimum=1),
                      min_gene_counts=_number(values, "min_gene_counts", "Min counts per gene", whole=True),
                      max_adj_p=max_adj_p)
@@ -1837,14 +2106,19 @@ def conditions_payload(run: AnalysisRun, group: str | None = None) -> dict[str, 
     """Everything the Compare Conditions page shows: the choices, the settings and, once it has run,
     the results (the full gene table only for `group`, the group chosen on the page)."""
     available = conditions_available(run)
-    payload: dict[str, Any] = {**available, "options": None, "settings": None, "results": None}
+    payload: dict[str, Any] = {**available, "options": None, "settings": None, "results": None,
+                               # Normalized input: only cell shares are compared (the gene test needs raw counts).
+                               "genes_text": condition_tools.NEEDS_RAW_COUNTS_TEXT if run.normalized_input else None}
     if not available["visible"]:
         return payload
-    names = list(dict.fromkeys(s["condition"] for s in run.samples if s.get("condition")))
-    per_condition = {n: sum(1 for s in run.samples if s.get("condition") == n) for n in names}
+    in_analysis = run.samples_in_analysis  # samples left out on Quality Control don't count
+    names = list(dict.fromkeys(s["condition"] for s in in_analysis if s.get("condition")))
+    per_condition = {n: sum(1 for s in in_analysis if s.get("condition") == n) for n in names}
     obs = run.result("load").obs
     pairing = (condition_tools.pairing_choices(obs, load_tools.SAMPLE_KEY, load_tools.CONDITION_KEY)
                if load_tools.CONDITION_KEY in obs else [])
+    adjust = (condition_tools.adjust_choices(obs, load_tools.SAMPLE_KEY, load_tools.CONDITION_KEY)
+              if load_tools.CONDITION_KEY in obs else [])
     groupings = []
     for key, label in CONDITION_GROUPINGS:
         try:
@@ -1861,10 +2135,12 @@ def conditions_payload(run: AnalysisRun, group: str | None = None) -> dict[str, 
     shown = replace(current, reference=current.reference if current.reference in names else reference,
                     test=current.test if current.test in names else test,
                     paired_by=current.paired_by if current.paired_by in pairing else (pairing[0] if pairing else None),
+                    adjust_for=current.adjust_for if current.adjust_for in adjust else None,
                     group_by=current.group_by if current.group_by in {g["value"] for g in groupings} else "leiden")
     payload["options"] = {
         "conditions": [{"name": n, "n_samples": per_condition[n]} for n in names],
         "pairing": pairing,
+        "adjust": adjust,  # columns with one value per sample that can be adjusted for (e.g. batch)
         "groupings": groupings,
         "min_samples": condition_tools.MIN_SAMPLES_PER_CONDITION,
     }
@@ -1892,7 +2168,7 @@ def conditions_payload(run: AnalysisRun, group: str | None = None) -> dict[str, 
         "settings": c["settings"],
         "ran_at": c["ran_at"],
         "grouping_label": dict(CONDITION_GROUPINGS)[c["settings"]["group_by"]],
-        "design": {"reference": d.reference, "test": d.test, "paired_by": d.paired_by,
+        "design": {"reference": d.reference, "test": d.test, "paired_by": d.paired_by, "adjust_for": d.adjust_for,
                    "samples": records(samples.rename(columns={samples.columns[0]: "sample"})),
                    "excluded": list(d.excluded)},
         "composition": records(summary.composition),
@@ -1911,6 +2187,10 @@ def conditions_confirmation(run: AnalysisRun) -> str | None:
     s = condition_tools.short_summary(run.comparison["summary"], run.comparison["settings"]["max_adj_p"])
     n = s["n_samples"]
     paired = f", paired by {s['paired_by']}" if s["paired_by"] else ""
+    if run.normalized_input:
+        return (f"Compared {s['test']} ({n[s['test']]} samples) with {s['reference']} ({n[s['reference']]} samples)"
+                f"{', paired by ' + s['paired_by'] if s['paired_by'] else ''}: {s['n_groups_changed']} of {s['n_groups']} "
+                "groups changed in share. Gene changes weren't tested: they need raw counts.")
     skipped = f" ({s['n_groups_skipped']} skipped: too few samples)" if s["n_groups_skipped"] else ""
     return (f"Compared {s['test']} ({n[s['test']]} samples) with {s['reference']} ({n[s['reference']]} samples){paired}: "
             f"{s['n_groups_changed']} of {s['n_groups']} groups changed in share; {s['n_genes_changed']:,} significant "

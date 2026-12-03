@@ -77,6 +77,9 @@ class FilterParams:
     max_pct_counts_mt: float | None = None  # keep cells with pct_counts_mt < this
     # Left out of the record when empty, so a single dataset's record is as before.
     sample_limits: tuple[SampleLimits, ...] = field(default=(), metadata={"omit_if_empty": True})
+    # Several samples: samples left out entirely (all their cells removed first), e.g. after seeing a bad sample's
+    # QC (analyst, 2026-11-30). Left out of the record when empty.
+    left_out_samples: tuple[str, ...] = field(default=(), metadata={"omit_if_empty": True})
 
 
 def filter_from_dict(values: Mapping[str, Any]) -> FilterParams:
@@ -84,6 +87,7 @@ def filter_from_dict(values: Mapping[str, Any]) -> FilterParams:
     values = dict(values)
     values["sample_limits"] = tuple(SampleLimits(**s) if isinstance(s, Mapping) else s
                                     for s in values.get("sample_limits") or ())
+    values["left_out_samples"] = tuple(str(s) for s in values.get("left_out_samples") or ())
     return FilterParams(**values)
 
 
@@ -249,6 +253,21 @@ class MarkerDatabaseParams:
 
     species: str | None = None  # "human" or "mouse"; None = not chosen yet
     min_markers: int = 3  # the app's own rule: fewer markers in the data -> cell type not tested
+    # The marker check's reference is fixed, not chosen on the page (analyst, 2026-12-02/03, after the
+    # before/after comparisons): the Census table merged with CellGuide's canonical markers and CellMarker 2.0
+    # (`marker_sources.merge_markers`). Empty = Census only.
+    literature: tuple[str, ...] = ("cellguide", "cellmarker")
+    # CellMarker 2.0 genes are used only when at least this many papers report them for the cell type and
+    # tissue (analyst, 2026-12-03: unfiltered, single-paper-heavy lists of up to 842 genes hid specific cell
+    # types; with 3+ papers the demo's B-cell cluster was named by both checks and nothing else changed).
+    cellmarker_min_papers: int = 3
+    # Leave ribosomal and mitochondrial genes out of the literature lists, as the Census lists do
+    # (`CensusMarkerParams.excluded_genes`; they caused a false tie on the demo).
+    clean_literature: bool = True
+    # Where a Census table exists, the literature only adds genes to Census's cell types, no new cell types
+    # (a 14-gene CellGuide "B cell" list gave a confident B cell in mouse brain data). Tissues without a
+    # Census table take their cell types from the literature (there are no others).
+    literature_genes_only: bool = True
 
 
 @dataclass(frozen=True)
@@ -289,6 +308,10 @@ class EnrichmentParams:
     # The two checks below are the app's own rules (agreed 2026-10-28).
     min_overlap: int = 3  # at least this many of the cell type's markers among the top genes
     ambiguity_fold: float = 10.0  # best adjusted p-value at least this many times smaller than a significant runner-up's
+    # When the only problem is a tie between cell types that share one closest broader type in the Cell
+    # Ontology (no broader than a broad type), name that shared type instead of leaving the cluster
+    # Unresolved (status "shared_type"). The app's own rule; on since the comparison (analyst, 2026-12-02).
+    shared_type_on_tie: bool = True
 
 
 @dataclass(frozen=True)
@@ -345,6 +368,8 @@ class ConditionParams:
     reference: str | None = None  # the baseline condition (e.g. untreated)
     test: str | None = None  # the condition compared with it
     paired_by: str | None = None  # obs column naming the subject (e.g. donor) with samples in both conditions
+    # obs column (one value per sample, e.g. batch) adjusted for in both tests: ~ batch + condition (analyst, 2026-11-30)
+    adjust_for: str | None = None
     # The app's own rule: a sample's pseudobulk for a group needs at least this many cells.
     min_cells: int = 10
     # DESeq2's vignette pre-filter: genes with fewer counts in total (over the group's samples) are left out.

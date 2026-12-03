@@ -110,6 +110,30 @@ def find_elbow(variance_ratio) -> int:
     return int(np.argmax(distance)) + 1
 
 
+def top_genes_per_pc(adata: ad.AnnData, n_genes: int = 10, n_pcs: int | None = None) -> list[dict]:
+    """For each PC (the first `n_pcs`, default all): the `n_genes` genes with the largest positive and
+    the largest negative weights in `varm["PCs"]` (as Scanpy's `pl.pca_loadings` picks them). Each entry:
+    {pc (1-based), positive: [{gene, weight}, …] largest first, negative: [{gene, weight}, …] most
+    negative first}. A PC's sign is arbitrary (another run can flip it); which genes sit together at
+    one end is what matters. Raises ValueError without PCA results."""
+    if "PCs" not in adata.varm:
+        raise ValueError("No PCA gene weights: run PCA first.")
+    weights = np.asarray(adata.varm["PCs"])
+    genes = adata.var_names.astype(str)
+    count = weights.shape[1] if n_pcs is None else min(n_pcs, weights.shape[1])
+    k = min(n_genes, weights.shape[0] // 2)
+    out = []
+    for pc in range(count):
+        w = weights[:, pc]
+        order = np.argsort(w, kind="stable")
+        positive = order[::-1][:k]
+        negative = order[:k]
+        out.append({"pc": pc + 1,
+                    "positive": [{"gene": genes[i], "weight": float(w[i])} for i in positive],
+                    "negative": [{"gene": genes[i], "weight": float(w[i])} for i in negative]})
+    return out
+
+
 def compute_neighbors(
     adata: ad.AnnData, params: NeighborsParams
 ) -> tuple[ad.AnnData, NeighborsSummary]:

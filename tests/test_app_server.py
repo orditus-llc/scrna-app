@@ -99,6 +99,84 @@ def uploaded(path, name: str) -> list[dict]:
     return [{"name": name, "size": path.stat().st_size, "type": "", "datapath": str(path)}]
 
 
+def test_uploading_processed_values_asks_whats_in_the_file(processed_path):
+    """Scanpy's processed PBMC3k (scaled main matrix, log of the counts in its raw part): the page
+    is told what each matrix holds and suggests the raw part; a wrong answer changes nothing."""
+    with test_server(APP, timeout_secs=60) as ts:
+        ts.set_inputs(upload_data=uploaded(processed_path, "pbmc3k_processed.h5ad"))
+        values = workflow(ts)["dataset"]["metadata"]["values"]
+        assert {s["where"]: s["kind"] for s in values["sources"]} == {"X": "scaled", "raw": "log_counts"}
+        assert values["suggested"] == "raw" and values["suggested_values"] == "raw"
+        assert values["current"] == {"values": "raw", "where": "raw", "logged": None}
+        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"values": "normalized", "where": "X",
+                                                             "species": "human", "tissue": "blood"}})
+        data = workflow(ts)
+        assert "scaled values" in data["notice"]["text"] and not data["dataset"]["metadata"]["confirmed"]
+        ts.set_inputs(confirm_metadata={"n": 2, "settings": {"values": "raw", "where": "raw",
+                                                             "species": "human", "tissue": "blood"}})
+        meta = workflow(ts)["dataset"]["metadata"]
+        assert meta["confirmed"] and meta["values"]["text"] == "Raw counts"
+
+
+def test_normalized_values_skip_quality_control(raw_data_path, tmp_path):
+    """An upload of log-normalized values, confirmed as normalized: Quality Control's two steps run by
+    themselves (shown as skipped, genes per cell only), Preprocessing doesn't normalize, and the
+    pages' data builds without QC values that weren't measured."""
+    import anndata as ad
+    import pandas as pd
+    import scanpy as sc
+    x = ad.read_h5ad(raw_data_path)[:600].copy()
+    sc.pp.filter_genes(x, min_cells=3)
+    sc.pp.normalize_total(x)
+    sc.pp.log1p(x)
+    path = tmp_path / "lognorm.h5ad"
+    ad.AnnData(X=x.X, obs=pd.DataFrame(index=x.obs_names), var=pd.DataFrame(index=x.var_names)).write_h5ad(path)
+    with test_server(APP, timeout_secs=60) as ts:
+        ts.set_inputs(upload_data=uploaded(path, "lognorm.h5ad"))
+        values = workflow(ts)["dataset"]["metadata"]["values"]
+        assert values["suggested_values"] == "normalized" and values["current"]["logged"] is True
+        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"values": "normalized", "species": "human", "tissue": "blood"}})
+        data = workflow(ts)
+        qc_step = next(s for s in data["steps"] if s["key"] == "quality_control")
+        assert qc_step["status"] == "done" and qc_step["skipped"]
+        assert qc_step["summary"] == "Skipped: normalized values (nothing filtered)"
+        qc = output(ts, "qc")
+        assert qc["normalized"] and len(qc["genes"]["n_genes"]) == 600
+        assert output(ts, "qc_preview") is None
+        pre = output(ts, "preprocessing")
+        assert pre["normalized"]["logged"] is True
+        ts.set_inputs(run_preprocess={"n": 1, "settings": {**PREPROCESS_BOXES, "regress": False}})
+        data = workflow(ts)
+        assert data["notice"] is None
+        assert "used your normalized values (already log-transformed)" in next(
+            s for s in data["steps"] if s["key"] == "preprocessing")["confirmation"]
+        ts.set_inputs(run_reduction={"n": 1, "settings": REDUCTION_BOXES})
+        assert output(ts, "reduction")["results"]["cells"]["total_counts"] is None
+
+
+def test_uploading_a_text_table_asks_where_the_genes_are(tmp_path):
+    """A table whose names don't show the layout: the page is asked, and the answer re-reads it."""
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(1)
+    frame = pd.DataFrame(rng.poisson(2, size=(40, 15)), index=[f"g{i}" for i in range(40)],
+                         columns=[f"cell{i}" for i in range(15)])
+    path = tmp_path / "plain.csv"
+    frame.to_csv(path)
+    with test_server(APP, timeout_secs=60) as ts:
+        ts.set_inputs(upload_data=uploaded(path, "plain.csv"))
+        data = workflow(ts)
+        assert data["dataset"]["file_format"] == "Text table (.csv)"
+        table = data["dataset"]["metadata"]["table"]
+        assert table["detected"] is None and table["current"] == "rows"
+        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"values": "raw", "species": "other"}})
+        assert "rows or the columns" in workflow(ts)["notice"]["text"]
+        ts.set_inputs(confirm_metadata={"n": 2, "settings": {"values": "raw", "species": "other", "genes_in": "columns"}})
+        data = workflow(ts)
+        assert data["dataset"]["metadata"]["confirmed"] and data["dataset"]["n_cells"] == 40
+        assert data["dataset"]["metadata"]["table"]["confirmed"] == "columns"
+
+
 def test_uploading_a_10x_file_starts_its_analysis(mouse_10x_path):
     """An upload is loaded and checked, then waits for its species and tissue: Quality Control
     and "Run the remaining steps" refuse until they are confirmed."""
@@ -106,15 +184,15 @@ def test_uploading_a_10x_file_starts_its_analysis(mouse_10x_path):
         ts.set_inputs(upload_data=uploaded(mouse_10x_path, "my_brain_cells.h5"))
         data = workflow(ts)
         assert data["notice"] is None
-        assert data["steps"][0]["status"] == "not_run" and data["steps"][0]["waiting"] == "Confirm species and tissue"
+        assert data["steps"][0]["status"] == "not_run" and data["steps"][0]["waiting"] == "Confirm your data"
         assert all(s["locked"] for s in data["steps"][1:])
         ts.set_inputs(run_qc={"n": 1, "settings": {"mito_prefix": "mt-"}})
         assert workflow(ts)["notice"]["text"] == payloads.CONFIRM_FIRST
         ts.set_inputs(run_remaining=1)
         assert workflow(ts)["notice"]["text"] == payloads.CONFIRM_FIRST and workflow(ts)["run_remaining"] is None
-        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"species": "mouse", "tissue": None}})
+        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"values": "raw", "species": "mouse", "tissue": None}})
         assert workflow(ts)["notice"]["text"] == "Choose the tissue."  # nothing changed
-        ts.set_inputs(confirm_metadata={"n": 2, "settings": {"species": "mouse", "tissue": "brain", "about": "E18"}})
+        ts.set_inputs(confirm_metadata={"n": 2, "settings": {"values": "raw", "species": "mouse", "tissue": "brain", "about": "E18"}})
         data = workflow(ts)
         assert data["steps"][0]["status"] == "done" and not any(s["locked"] for s in data["steps"])
         assert data["dataset"]["metadata"]["text"] == "Mouse · Brain" and data["dataset"]["metadata"]["about"] == "E18"
@@ -142,10 +220,10 @@ def test_a_bad_upload_leaves_the_current_analysis_alone(tmp_path):
     with test_server(APP, timeout_secs=60) as ts:
         ts.set_inputs(load_demo=1)
         ts.set_inputs(run_qc=1)
-        ts.set_inputs(upload_data=uploaded(bad, "counts.csv"))
+        ts.set_inputs(upload_data=uploaded(bad, "counts.xlsx"))  # (.csv is read since 2026-11-29)
         data = workflow(ts)
         assert data["notice"]["step"] == "data_overview"
-        assert "'counts.csv' isn't a supported format" in data["notice"]["text"]
+        assert "'counts.xlsx' isn't a supported format" in data["notice"]["text"]
         assert data["dataset"]["label"].startswith("Demo data:")  # still the demo
         assert [e["label"] for e in data["run_log"]] == ["Data Overview", "QC metrics"]  # nothing lost
 
@@ -258,7 +336,7 @@ REDUCTION_BOXES = boxes(payloads.reduction_settings(REFERENCE_PRESET))
 # come from the dataset's metadata (the demo's: human blood).
 ANNOTATION_BOXES = {"top_n_genes": "100", "max_adj_p": "0.05", "min_overlap": "3", "ambiguity_fold": "10"}
 # Confirming an uploaded mouse brain file's species and tissue on Data Overview.
-CONFIRM_MOUSE = {"n": 1, "settings": {"species": "mouse", "tissue": "brain", "about": ""}}
+CONFIRM_MOUSE = {"n": 1, "settings": {"values": "raw", "species": "mouse", "tissue": "brain", "about": ""}}
 
 
 # With regression off, scaling a sparse matrix makes it dense; Scanpy says so (expected).
@@ -350,10 +428,15 @@ def test_whole_analysis_from_the_pages():
         ts.set_inputs(run_annotation={"n": 1, "settings": ANNOTATION_BOXES})
         result = output(ts, "annotation")["results"]
         # The demo's tissue is Census's "blood"; CellTypist's answer comes with it.
-        assert result["database"]["name"] == "CELLxGENE Census" and result["settings"]["census_tissue"] == "blood"
+        # The marker check's fixed reference: Census merged with CellGuide's published markers (2026-12-02).
+        # (+ CellMarker 2.0 where its files are saved; a fresh copy of the project has none)
+        assert result["database"]["sources"][:2] == ["CELLxGENE Census", "CellGuide canonical markers"]
+        assert set(result["database"]["sources"]) <= {"CELLxGENE Census", "CellGuide canonical markers", "CellMarker 2.0"}
+        assert result["settings"]["census_tissue"] == "blood"
         assert result["no_reference"] is False and result["celltypist"]["model"] == "Immune_All_Low.pkl"
         for c in result["clusters"]:
-            assert c["predicted_label"] in (c["best_candidate"], "Unresolved")
+            # The best candidate, Unresolved, or the type a tie's candidates share ("shared_type").
+            assert c["predicted_label"] in (c["best_candidate"], "Unresolved") or c["status"] == "shared_type"
         data = workflow(ts)
         assert [s["status"] for s in data["steps"]] == ["done"] * 7
         assert data["next_step"] is None
@@ -433,7 +516,7 @@ def test_run_remaining_stops_where_a_choice_is_needed(mouse_10x_path, fresh_reac
     async def check():
         async with test_server_async(APP, timeout_secs=300) as ts:
             await ts.set_inputs(upload_data=uploaded(mouse_10x_path, "brain.h5"))
-            await ts.set_inputs(confirm_metadata={"n": 1, "settings": {"species": "other"}})
+            await ts.set_inputs(confirm_metadata={"n": 1, "settings": {"values": "raw", "species": "other"}})
             await ts.set_inputs(run_remaining=1)
             job = await wait_for_job(ts)
             assert job["status"] == "stopped" and job["total"] == 6 and job["stopped_step"] == "cell_type_annotation"
@@ -586,7 +669,7 @@ def test_quality_control_per_sample_from_the_page(kang_path):
     with test_server(APP, timeout_secs=240) as ts:
         ts.set_inputs(upload_data=uploaded(kang_path, "kang.h5ad"))
         ts.set_inputs(define_samples={"n": 1, "settings": {"sample_column": "replicate", "condition_column": "label"}})
-        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"species": "human", "tissue": "blood"}})
+        ts.set_inputs(confirm_metadata={"n": 1, "settings": {"values": "raw", "species": "human", "tissue": "blood"}})
         ts.set_inputs(run_qc={"n": 1, "settings": {"mito_prefix": "MT-"}})
         qc = output(ts, "qc")
         limits = qc["filter"]["current"]["sample_limits"]

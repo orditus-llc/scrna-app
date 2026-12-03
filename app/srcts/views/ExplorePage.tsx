@@ -10,6 +10,7 @@ import { Note } from "../components/fields";
 import { ExportButtons } from "../components/ExportButtons";
 import { GroupedUmap, percent, type UmapGroup } from "../components/GroupedUmap";
 import { PlotlyChart } from "../components/PlotlyChart";
+import { SplitUmap, type Coloring } from "../components/SplitUmap";
 import { Button } from "../components/ui/button";
 import { clusterColors } from "../lib/clusterColors";
 import { reviewedGroups } from "../lib/reviewedGroups";
@@ -61,8 +62,51 @@ export function ExplorePage({
   );
 }
 
+/** The predicted cell types' groups and colors: each type takes its first cluster's color, Unresolved grey. */
+function cellTypeGroups(p: NonNullable<Results["predictions"]>, cColors: Record<string, string>) {
+  const counts: Record<string, number> = {};
+  p.cell_label.forEach((l) => (counts[l] = (counts[l] ?? 0) + 1));
+  const labels = Object.keys(counts).sort((a, b) => {
+    const ia = a === p.unresolved_label ? Infinity : p.label_order.indexOf(a);
+    const ib = b === p.unresolved_label ? Infinity : p.label_order.indexOf(b);
+    return ia - ib;
+  });
+  const of: Record<string, string[]> = {};
+  p.clusters.forEach((c) => (of[c.predicted_label] = [...(of[c.predicted_label] ?? []), c.cluster]));
+  const colors = Object.fromEntries(labels.map((l) => [l, l === p.unresolved_label ? UNRESOLVED_COLOR : cColors[of[l][0]]]));
+  return { groups: labels.map((l): UmapGroup => ({ key: l, label: l, n: counts[l] })), colors, clustersOf: of };
+}
+
+/** Your labels where reviewed, the suggestion elsewhere (Unknown grey): per cell, groups and colors. */
+function reviewedColoring(results: Results, cColors: Record<string, string>, clusterOrder: string[]) {
+  const mine = results.reviewed ?? {};
+  const predicted = Object.fromEntries((results.predictions?.clusters ?? []).map((c) => [c.cluster, c.predicted_label]));
+  const unknown = results.predictions?.unresolved_label ?? results.not_reviewed_label;
+  const labels: Record<string, string> = {};
+  for (const c of clusterOrder) {
+    if (mine[c] !== undefined) labels[c] = mine[c];
+    else if (predicted[c] !== undefined && predicted[c] !== unknown) labels[c] = predicted[c];
+  }
+  return { ...reviewedGroups(results.cell_cluster, clusterOrder, labels, cColors, unknown), mine, predicted };
+}
+
+/** Cells by sample or by condition: per cell, groups and colors. */
+function sampleGroups(samples: ExploreSamples, by: "sample" | "condition") {
+  const names = by === "sample" ? samples.names : samples.conditions ?? [];
+  const idx = by === "sample" ? samples.cell_sample : samples.cell_condition ?? [];
+  const counts = names.map(() => 0);
+  idx.forEach((i) => (counts[i] += 1));
+  return {
+    groups: names.map((n, i): UmapGroup => ({ key: n, label: n, n: counts[i] })),
+    colors: clusterColors(names),
+    cellGroup: idx.map((i) => names[i]),
+  };
+}
+
 function Explorer({ results, gene, onNavigate }: { results: Results; gene: GenePayload | null; onNavigate: (page: Page) => void }) {
   const [mode, setMode] = useState<Mode>("cluster");
+  // Several samples: one panel per sample or per condition, side by side (multiple samples step 4).
+  const [splitBy, setSplitBy] = useState<"none" | "sample" | "condition">("none");
   const [, sendGene] = useShinyInput<string | null>("explore_gene", null, { debounceMs: 0 });
   const [query, setQuery] = useState("");
 
@@ -86,6 +130,48 @@ function Explorer({ results, gene, onNavigate }: { results: Results; gene: GeneP
     const starts = results.genes.filter((g) => g.toUpperCase().startsWith(q));
     return starts.slice(0, 8);
   }, [query, results.genes]);
+
+  // How the current choice colors the cells, for the side-by-side panels (null: nothing to split).
+  const coloring = useMemo((): Coloring | null => {
+    const groups = (cellGroup: string[], colors: Record<string, string>, order: string[], title: string): Coloring =>
+      ({ kind: "groups", cellGroup, colors, order, title });
+    if (mode === "cluster") {
+      const label = (c: string) => `Cluster ${c}`;
+      return groups(results.cell_cluster.map(label), Object.fromEntries(clusterOrder.map((c) => [label(c), cColors[c]])),
+                    clusterOrder.map(label), "Cluster");
+    }
+    if (mode === "cell_type" && predictions) {
+      const g = cellTypeGroups(predictions, cColors);
+      return groups(predictions.cell_label, g.colors, g.groups.map((x) => x.key), "Predicted cell type");
+    }
+    if (mode === "reviewed" && results.reviewed) {
+      const r = reviewedColoring(results, cColors, clusterOrder);
+      return groups(r.cellLabel, r.colors, r.groups.map((x) => x.key), "Your labels");
+    }
+    if ((mode === "sample" || mode === "condition") && results.samples) {
+      const s = sampleGroups(results.samples, mode);
+      return groups(s.cellGroup, s.colors, s.groups.map((x) => x.key), mode === "sample" ? "Sample" : "Condition");
+    }
+    if (mode === "n_genes" || mode === "total_counts" || mode === "pct_mt") {
+      const values = mode === "pct_mt" ? results.cells.pct_mt! : mode === "n_genes" ? results.cells.n_genes : results.cells.total_counts!;
+      return { kind: "values", values, greyZeros: false, title: QC_LABELS[mode], colorTitle: QC_LABELS[mode] };
+    }
+    if (mode === "gene" && gene && gene.ok) {
+      return { kind: "values", values: gene.values, greyZeros: true, title: `${gene.gene} expression`, colorTitle: "log-normalized" };
+    }
+    return null;
+  }, [mode, results, cColors, clusterOrder, predictions, gene]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const panels = useMemo(() => {
+    const s = results.samples;
+    if (!s || splitBy === "none") return null;
+    const names = splitBy === "sample" ? s.names : s.conditions ?? [];
+    const idx = splitBy === "sample" ? s.cell_sample : s.cell_condition ?? [];
+    const cells: number[][] = names.map(() => []);
+    idx.forEach((k, i) => cells[k].push(i));
+    return names.map((name, k) => ({ name, cells: cells[k] }));
+  }, [results.samples, splitBy]);
+  const split = panels !== null && coloring !== null && mode !== "composition";
 
   const modeButton = (key: Mode, label: string, enabled = true, note?: string) => (
     <button
@@ -125,7 +211,7 @@ function Explorer({ results, gene, onNavigate }: { results: Results; gene: GeneP
               </>
             )}
             {modeButton("n_genes", QC_LABELS.n_genes)}
-            {modeButton("total_counts", QC_LABELS.total_counts)}
+            {modeButton("total_counts", QC_LABELS.total_counts, results.cells.total_counts !== null)}
             {modeButton("pct_mt", QC_LABELS.pct_mt, results.cells.pct_mt !== null)}
             {modeButton("gene", gene && gene.ok ? `Gene: ${gene.gene}` : "Gene", gene !== null && gene.ok)}
           </div>
@@ -205,7 +291,39 @@ function Explorer({ results, gene, onNavigate }: { results: Results; gene: GeneP
       </aside>
 
       <section aria-label="UMAP" className="flex min-w-0 flex-[999_1_640px] flex-col gap-3">
-        {mode === "cluster" && (
+        {results.samples && mode !== "composition" && (
+          <div className="flex flex-wrap items-center gap-3 text-[14px]">
+            <span className="font-bold">Split by</span>
+            <div role="radiogroup" aria-label="Split by" className="flex border border-field">
+              {(["none", "sample", "condition"] as const)
+                .filter((v) => v !== "condition" || results.samples?.conditions)
+                .map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    role="radio"
+                    aria-checked={splitBy === v}
+                    onClick={() => setSplitBy(v)}
+                    className={cn("px-3 py-[6px]", splitBy === v ? "bg-ink font-bold text-white" : "bg-white hover:bg-chip")}
+                  >
+                    {v === "none" ? "One map" : v === "sample" ? `Sample (${results.samples!.names.length})` : "Condition"}
+                  </button>
+                ))}
+            </div>
+            {split && <span className="text-[13px] text-muted">Each panel: that {splitBy}'s cells in color, all cells in grey behind.</span>}
+          </div>
+        )}
+        {split && (
+          <>
+            <div className="border-b border-field pb-[10px]">
+              <h2 className="m-0 text-[16px] font-bold">
+                {coloring!.title} by {splitBy}
+              </h2>
+            </div>
+            <SplitUmap panels={panels!} umap={results.umap} barcodes={results.cells.barcode} coloring={coloring!} splitLabel={splitBy} />
+          </>
+        )}
+        {!split && mode === "cluster" && (
           <GroupedUmap
             title="Clusters on the UMAP"
             description="Hover or click a cluster to highlight it and see its details."
@@ -227,21 +345,21 @@ function Explorer({ results, gene, onNavigate }: { results: Results; gene: GeneP
             )}
           />
         )}
-        {mode === "reviewed" && results.reviewed && <ReviewedView results={results} cColors={cColors} clusterOrder={clusterOrder} />}
-        {(mode === "sample" || mode === "condition") && results.samples && (
+        {!split && mode === "reviewed" && results.reviewed && <ReviewedView results={results} cColors={cColors} clusterOrder={clusterOrder} />}
+        {!split && (mode === "sample" || mode === "condition") && results.samples && (
           <SampleView results={results} samples={results.samples} by={mode} />
         )}
         {mode === "composition" && results.samples && (
           <CompositionView results={results} samples={results.samples} cColors={cColors} />
         )}
-        {mode === "cell_type" && predictions && (
+        {!split && mode === "cell_type" && predictions && (
           <CellTypeView results={results} cColors={cColors} onGene={pickGene} onNavigate={onNavigate} />
         )}
-        {(mode === "n_genes" || mode === "total_counts" || mode === "pct_mt") && (
+        {!split && (mode === "n_genes" || mode === "total_counts" || mode === "pct_mt") && (
           <ContinuousView
             title={QC_LABELS[mode]}
             description="Colored by this QC value (before filtering)."
-            values={mode === "pct_mt" ? results.cells.pct_mt! : mode === "n_genes" ? results.cells.n_genes : results.cells.total_counts}
+            values={mode === "pct_mt" ? results.cells.pct_mt! : mode === "n_genes" ? results.cells.n_genes : results.cells.total_counts!}
             results={results}
             greyZeros={false}
             colorTitle={QC_LABELS[mode]}
@@ -249,14 +367,14 @@ function Explorer({ results, gene, onNavigate }: { results: Results; gene: GeneP
         )}
         {mode === "gene" && gene && gene.ok && (
           <>
-            <ContinuousView
+            {!split && <ContinuousView
               title={`${gene.gene} expression`}
               description={`Each dot is a cell. Grey = ${gene.gene} not detected; light to dark teal = higher log-normalized expression. ${gene.n_expressing.toLocaleString("en-US")} of ${results.cells.barcode.length.toLocaleString("en-US")} cells (${percent(gene.n_expressing, results.cells.barcode.length)}) express it.`}
               values={gene.values}
               results={results}
               greyZeros
               colorTitle="log-normalized"
-            />
+            />}
             <GeneByCluster gene={gene} cColors={cColors} />
           </>
         )}
@@ -323,21 +441,7 @@ function CellTypeView({
   onNavigate: (page: Page) => void;
 }) {
   const p = results.predictions!;
-  const { groups, colors, clustersOf } = useMemo(() => {
-    const counts: Record<string, number> = {};
-    p.cell_label.forEach((l) => (counts[l] = (counts[l] ?? 0) + 1));
-    const labels = Object.keys(counts).sort((a, b) => {
-      const ia = a === p.unresolved_label ? Infinity : p.label_order.indexOf(a);
-      const ib = b === p.unresolved_label ? Infinity : p.label_order.indexOf(b);
-      return ia - ib;
-    });
-    const of: Record<string, string[]> = {};
-    p.clusters.forEach((c) => (of[c.predicted_label] = [...(of[c.predicted_label] ?? []), c.cluster]));
-    const colorOf = Object.fromEntries(
-      labels.map((l) => [l, l === p.unresolved_label ? UNRESOLVED_COLOR : cColors[of[l][0]]]),
-    );
-    return { groups: labels.map((l): UmapGroup => ({ key: l, label: l, n: counts[l] })), colors: colorOf, clustersOf: of };
-  }, [p, cColors]);
+  const { groups, colors, clustersOf } = useMemo(() => cellTypeGroups(p, cColors), [p, cColors]);
 
   return (
     <GroupedUmap
@@ -515,20 +619,8 @@ function DetailsBox({ children }: { children: ReactNode }) {
 /** Your labels on the UMAP: your label for each reviewed cluster, the suggested cell type for the
  * others (Unknown in grey; analyst 2026-11-16). The suggestions themselves never change. */
 function ReviewedView({ results, cColors, clusterOrder }: { results: Results; cColors: Record<string, string>; clusterOrder: string[] }) {
-  const mine = results.reviewed ?? {};
-  const predicted = useMemo(
-    () => Object.fromEntries((results.predictions?.clusters ?? []).map((c) => [c.cluster, c.predicted_label])),
-    [results],
-  );
-  const unknown = results.predictions?.unresolved_label ?? results.not_reviewed_label;
-  const r = useMemo(() => {
-    const labels: Record<string, string> = {};
-    for (const c of clusterOrder) {
-      if (mine[c] !== undefined) labels[c] = mine[c];
-      else if (predicted[c] !== undefined && predicted[c] !== unknown) labels[c] = predicted[c];
-    }
-    return reviewedGroups(results.cell_cluster, clusterOrder, labels, cColors, unknown);
-  }, [results, cColors, clusterOrder, predicted, unknown]); // eslint-disable-line react-hooks/exhaustive-deps
+  const r = useMemo(() => reviewedColoring(results, cColors, clusterOrder), [results, cColors, clusterOrder]);
+  const { mine, predicted } = r;
   return (
     <GroupedUmap
       title="Your labels on the UMAP"
@@ -551,17 +643,7 @@ function ReviewedView({ results, cColors, clusterOrder }: { results: Results; cC
 
 /** The UMAP colored by sample or by condition (several samples only). */
 function SampleView({ results, samples, by }: { results: Results; samples: ExploreSamples; by: "sample" | "condition" }) {
-  const { groups, colors, cellGroup } = useMemo(() => {
-    const names = by === "sample" ? samples.names : samples.conditions ?? [];
-    const idx = by === "sample" ? samples.cell_sample : samples.cell_condition ?? [];
-    const counts = names.map(() => 0);
-    idx.forEach((i) => (counts[i] += 1));
-    return {
-      groups: names.map((n, i): UmapGroup => ({ key: n, label: n, n: counts[i] })),
-      colors: clusterColors(names),
-      cellGroup: idx.map((i) => names[i]),
-    };
-  }, [samples, by]);
+  const { groups, colors, cellGroup } = useMemo(() => sampleGroups(samples, by), [samples, by]);
   return (
     <GroupedUmap
       title={by === "sample" ? "Samples on the UMAP" : "Conditions on the UMAP"}

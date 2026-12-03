@@ -14,6 +14,7 @@ from dataclasses import replace
 
 import anndata as ad
 import numpy as np
+import pandas as pd
 import pytest
 
 from scrna_analysis.export import ExportError, analyzed_anndata
@@ -118,3 +119,59 @@ def test_export_information_for_the_page(raw_data_path, reviewed_run):
     assert full["h5ad_name"] == "pbmc3k_analyzed.h5ad" and full["report_name"] == "pbmc3k_run-report.html"
     assert payloads.export_file_name("My Brain Cells.h5", "analyzed", "h5ad") == "my-brain-cells_analyzed.h5ad"
     assert payloads.export_file_name(None, "run report", "html") == "run-report.html"
+
+
+# --- Colors, gene weights and "What's in the file" (2026-12-01) ------------------------------------------
+
+def test_colors_and_gene_weights_in_the_file(reviewed_run):
+    """The app's colors (as the page computes them) and the PCA gene weights are saved in Scanpy's
+    convention, and the "What's in the file" list names exactly what the file holds."""
+    from scrna_analysis import colors
+    from scrna_analysis.export import analyzed_anndata, contents
+    run = reviewed_run
+    out = analyzed_anndata(run)
+    clusters = list(out.obs["leiden"].cat.categories)
+    assert out.uns["leiden_colors"] == [colors.group_colors(sorted(clusters, key=int))[c] for c in clusters]
+    final = run.stage_result("annotate").details["final"].set_index("cluster")
+    for label, color in zip(out.obs["cell_type_predicted"].cat.categories, out.uns["cell_type_predicted_colors"]):
+        if label == "Unknown":
+            assert color == colors.GREY
+        else:  # its first cluster's color
+            first = min((c for c in final.index if final.loc[c, "final_label"] == label), key=int)
+            assert color == colors.group_colors(sorted(clusters, key=int))[first]
+    order = sorted(clusters, key=int)
+    mine = {c: r.label for c, r in run.review.items()}
+    reviewed = dict(zip(out.obs["cell_type_reviewed"].cat.categories, out.uns["cell_type_reviewed_colors"]))
+    assert reviewed["Not reviewed"] == colors.GREY
+    for cluster, label in mine.items():
+        assert reviewed[label] == colors.group_colors(order)[cluster]
+    base = run.result("reduce_dimensions")
+    weights = pd.DataFrame(out.varm["PCs"], index=out.var_names)
+    np.testing.assert_array_equal(weights.loc[base.var_names].to_numpy(), base.varm["PCs"].astype(np.float32))
+    assert (weights.drop(index=base.var_names).to_numpy() == 0).all()
+    listed = {c["part"]: c for c in contents(run)}
+    assert listed["Cell columns"]["what"].split(", ") == list(out.obs.columns)
+    assert listed["Colors"]["what"].split(", ") == [k for k in out.uns if k.endswith("_colors")]
+    assert set(listed) >= {"Main matrix", "Layer", "Gene weights", "Cell coordinates", "Neighbor graph"}
+    assert out.layers["counts"].shape == out.shape and f"{out.n_obs:,} cells × {out.n_vars:,} genes" in listed["Main matrix"]["what"]
+    import json
+    assert json.loads(out.uns["orditus"])["export"]["colors"] == [k for k in out.uns if k.endswith("_colors")]
+
+
+def test_sample_and_condition_colors(raw_data_path, tmp_path):
+    from scrna_analysis import colors
+    from scrna_analysis.load_data import SampleFile, load_dataset
+    adata, _ = load_dataset(raw_data_path)
+    files = []
+    for i, (name, condition) in enumerate([("B", "stim"), ("A", "ctrl"), ("C", "stim")]):
+        path = tmp_path / f"{name}.h5ad"
+        adata[i * 300:(i + 1) * 300].copy().write_h5ad(path)
+        files.append(SampleFile(str(path), name, condition=condition))
+    run = AnalysisRun(None, sample_files=files)
+    for stage in ("load", "compute_qc_metrics", "apply_filter", "preprocess"):
+        getattr(run, stage)()
+    out = analyzed_anndata(run)
+    assert list(out.obs["sample"].cat.categories) == ["B", "A", "C"]  # load order, as the page lists them
+    assert out.uns["sample_colors"] == list(colors.group_colors(["B", "A", "C"]).values())
+    assert out.uns["condition_colors"] == list(colors.group_colors(["ctrl", "stim"]).values())
+    assert "PCs" not in out.varm  # no PCA yet, so no gene weights

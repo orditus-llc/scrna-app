@@ -26,6 +26,7 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import scanpy as sc
+from scipy import sparse
 from scipy.stats import median_abs_deviation
 
 from scrna_analysis.load_data import SAMPLE_KEY
@@ -166,8 +167,8 @@ class FilterPreview:
     kept_cells: pd.Index  # cell barcodes, in their original order
     kept_genes: pd.Index  # gene names, in their original order
     # Removed at each step, in the order the filters are applied (no double counting):
-    # "cells: min_genes", "genes: min_cells", "cells: max_n_genes_by_counts",
-    # "cells: max_pct_counts_mt". Disabled filters are left out.
+    # "cells: left_out" (whole samples left out; only when any are), "cells: min_genes", "genes: min_cells",
+    # "cells: max_n_genes_by_counts", "cells: max_pct_counts_mt". Disabled filters are left out.
     removed_in_order: dict[str, int] = field(default_factory=dict)
     # Cells failing each cell criterion on its own (these can overlap).
     cells_failing_each: dict[str, int] = field(default_factory=dict)
@@ -193,6 +194,20 @@ class FilterPreview:
             "cells_failing_each": dict(self.cells_failing_each),
             **({"by_sample": {k: dict(v) for k, v in self.by_sample.items()}} if self.by_sample else {}),
         }
+
+
+def count_genes_per_cell(adata: ad.AnnData) -> ad.AnnData:
+    """A copy with `obs["n_genes_by_counts"]`: the number of genes with a non-zero value in each cell.
+
+    For already-normalized values, the only Quality Control measure that stays exact: normalizing
+    and log-transforming keep zeros at zero, while total counts and % mitochondrial change meaning.
+    """
+    out = adata.copy()
+    x = out.X
+    # (Sparse matrices can store explicit zeros, which aren't genes with a value.)
+    nonzero = np.asarray((x != 0).sum(axis=1)).ravel() if sparse.issparse(x) else np.count_nonzero(np.asarray(x), axis=1)
+    out.obs["n_genes_by_counts"] = np.asarray(nonzero, dtype=np.int64)
+    return out
 
 
 def genes_with_prefix(var_names, prefix: str) -> tuple[str, ...]:
@@ -290,23 +305,27 @@ def preview_filter(adata: ad.AnnData, params: FilterParams) -> FilterPreview:
     """
     _check_ready_to_filter(adata, params)
 
+    in_kept_sample = _in_kept_samples(adata, params)  # step 0: whole samples left out (all True when none)
     pass_min_genes, below_max_genes, below_max_mt = _cell_checks(adata, params)
+    passed_1 = in_kept_sample & pass_min_genes
     # Step 2: the same count Scanpy's filter_genes uses (detected = > 0), on the remaining cells.
-    cells_per_gene = np.asarray((adata.X[pass_min_genes] > 0).sum(axis=0)).ravel()
+    cells_per_gene = np.asarray((adata.X[passed_1] > 0).sum(axis=0)).ravel()
     keep_genes = cells_per_gene >= params.min_cells
-    keep_cells = pass_min_genes & below_max_genes & below_max_mt
+    keep_cells = passed_1 & below_max_genes & below_max_mt
 
-    removed = {
-        "cells: min_genes": int((~pass_min_genes).sum()),
+    removed = {"cells: left_out": int((~in_kept_sample).sum())} if params.left_out_samples else {}
+    removed.update({
+        "cells: min_genes": int((in_kept_sample & ~pass_min_genes).sum()),
         "genes: min_cells": int((~keep_genes).sum()),
-    }
-    failing = {"min_genes": int((~pass_min_genes).sum())}
+    })
+    failing = {"left_out": int((~in_kept_sample).sum())} if params.left_out_samples else {}
+    failing["min_genes"] = int((~pass_min_genes).sum())
     if _limit_on(params, "max_n_genes_by_counts"):
-        removed["cells: max_n_genes_by_counts"] = int((pass_min_genes & ~below_max_genes).sum())
+        removed["cells: max_n_genes_by_counts"] = int((passed_1 & ~below_max_genes).sum())
         failing["max_n_genes_by_counts"] = int((~below_max_genes).sum())
     if _limit_on(params, "max_pct_counts_mt"):
         removed["cells: max_pct_counts_mt"] = int(
-            (pass_min_genes & below_max_genes & ~below_max_mt).sum()
+            (passed_1 & below_max_genes & ~below_max_mt).sum()
         )
         failing["max_pct_counts_mt"] = int((~below_max_mt).sum())
 
@@ -339,7 +358,8 @@ def cell_filter_failures(adata: ad.AnnData, params: FilterParams) -> pd.DataFram
     """
     _check_ready_to_filter(adata, params)
     pass_min_genes, below_max_genes, below_max_mt = _cell_checks(adata, params)
-    failures = {"min_genes": ~pass_min_genes}
+    failures = {"left_out": ~_in_kept_samples(adata, params)} if params.left_out_samples else {}
+    failures["min_genes"] = ~pass_min_genes
     if _limit_on(params, "max_n_genes_by_counts"):
         failures["max_n_genes_by_counts"] = ~below_max_genes
     if _limit_on(params, "max_pct_counts_mt"):
@@ -385,6 +405,22 @@ def _limits_per_cell(adata: ad.AnnData, params: FilterParams) -> tuple[np.ndarra
     return min_genes, max_genes, max_mt
 
 
+def _in_kept_samples(adata: ad.AnnData, params: FilterParams) -> np.ndarray:
+    """True for cells whose sample isn't left out (all True when none is). Raises `QCError` for unknown
+    samples or when every sample would be left out."""
+    if not params.left_out_samples:
+        return np.ones(adata.n_obs, dtype=bool)
+    if SAMPLE_KEY not in adata.obs:
+        raise QCError("Samples can be left out only when the data has several samples.")
+    names = sample_names(adata)
+    unknown = [s for s in params.left_out_samples if s not in names]
+    if unknown:
+        raise QCError(f"There is no sample {', '.join(unknown)} to leave out.")
+    if set(names) <= set(params.left_out_samples):
+        raise QCError("Every sample would be left out; keep at least one.")
+    return ~adata.obs[SAMPLE_KEY].astype(str).isin(params.left_out_samples).to_numpy()
+
+
 def _limit_on(params: FilterParams, name: str) -> bool:
     """Whether an upper limit is switched on for any cell."""
     if params.sample_limits:
@@ -412,6 +448,8 @@ def apply_filter(adata: ad.AnnData, params: FilterParams) -> tuple[ad.AnnData, F
     preview = preview_filter(adata, params)  # also runs all input checks
 
     filtered = adata.copy()
+    if params.left_out_samples:  # step 0: whole samples left out first
+        filtered = filtered[_in_kept_samples(filtered, params)].copy()
     if params.sample_limits:
         # Per-sample limits: Scanpy's filter_cells takes one number, so step 1 is done here the same
         # way (detected genes >= the cell's own limit; obs "n_genes" recorded as filter_cells does).

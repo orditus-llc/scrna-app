@@ -9,7 +9,7 @@ import type { Data, Layout } from "plotly.js-dist-min";
 import { useMemo, useState, type ReactNode } from "react";
 
 import { CsvDownload } from "../components/DownloadMenu";
-import { InfoBox, Note, RuledField, RuledSelect } from "../components/fields";
+import { InfoBox, Note, RuledCheck, RuledField, RuledSelect } from "../components/fields";
 import { GroupedUmap } from "../components/GroupedUmap";
 import { InfoTip } from "../components/InfoTip";
 import { MoreSection } from "../components/MoreSection";
@@ -26,6 +26,8 @@ import { goTo } from "../navigation";
 import {
   clickCount,
   type AnnotationBoxes,
+  type CompareCluster,
+  type CompareGene,
   type AnnotationPayload,
   type AnnotationSettings,
   type AnnotationStatus,
@@ -48,6 +50,7 @@ const TEAL_SCALE: [number, string][] = [
 ];
 export const STATUS_TEXT: Record<AnnotationStatus, string> = {
   confident: "Confident",
+  shared_type: "Confident (shared type)",
   too_few_markers: "Too few matching markers",
   not_significant: "Not significant",
   ambiguous: "Ambiguous",
@@ -77,12 +80,16 @@ function AnnotationContent({ workflow, data, step, onNavigate }: PageProps & { d
   const r = data.results;
   const meta = data.metadata;
   const census = data.census;
+  // The published marker lists the marker check uses (fixed, not chosen here; only those installed).
+  const literatureNames = data.literature
+    .filter((x) => x.available && data.settings.current.literature.includes(x.key))
+    .map((x) => x.name.replace(" canonical markers", ""));
   let missing: string | null = null;
   if (!meta.species) missing = "Confirm the species and tissue on Data Overview, then run.";
   else if (!meta.has_markers) missing = "Cell types can't be predicted for this species (the references cover human and mouse).";
   else if (!census.available) missing = "Choose the tissue on Data Overview, then run.";
 
-  const checks: (keyof AnnotationBoxes)[] = ["top_n_genes", "max_adj_p", "min_overlap", "ambiguity_fold"];
+  const checks: (keyof AnnotationBoxes)[] = ["top_n_genes", "max_adj_p", "min_overlap", "ambiguity_fold", "shared_type_on_tie"];
   const checksOf = (b: AnnotationBoxes) => Object.fromEntries(checks.map((k) => [k, b[k]]));
   const referenceBoxes = toBoxes(reference);
 
@@ -119,15 +126,25 @@ function AnnotationContent({ workflow, data, step, onNavigate }: PageProps & { d
               </button>
             {census.available && meta.has_markers && (
               <p className="m-0 mt-1 border-t border-field pt-2 text-[14px] text-body">
-                Marker check: <b className="text-ink">CELLxGENE Census</b> ({census.release}) ·{" "}
-                {census.has_table
-                  ? `reference cells from ${census.tissue?.toLowerCase()}`
-                  : `no reference for ${census.tissue?.toLowerCase()} yet, so the marker check won't run`}{" "}
-                <InfoTip label="About the Census reference">
+                Marker check: {census.has_table ? (
+                  <>
+                    <b className="text-ink">CELLxGENE Census</b> ({census.release}) markers from {census.tissue?.toLowerCase()}
+                    {literatureNames.length > 0 && <>, with published markers from {literatureNames.join(" and ")}</>}
+                  </>
+                ) : literatureNames.length > 0 ? (
+                  <>
+                    no Census reference for {census.tissue?.toLowerCase()} yet, so only published markers from{" "}
+                    {literatureNames.join(" and ")} are used
+                  </>
+                ) : (
+                  `no reference for ${census.tissue?.toLowerCase()} yet, so the marker check won't run`
+                )}{" "}
+                <InfoTip label="About the marker check's reference">
                   Marker genes computed ahead of time from healthy reference cells in CELLxGENE Census (CC BY 4.0): each cell
                   type with at least 100 cells from 2 or more studies, compared with the cell types it isn't related to in
-                  the Cell Ontology. A cell type is tested only if at least {data.selection.min_markers} of its markers are in
-                  your data. More tissues are being added.
+                  the Cell Ontology. Published marker genes from CellGuide (CZ CELLxGENE Discover) are added to the same cell
+                  types, without ribosomal and mitochondrial genes. A cell type is tested only if at least{" "}
+                  {data.selection.min_markers} of its markers are in your data. More tissues are being added.
                 </InfoTip>
               </p>
             )}
@@ -195,6 +212,14 @@ function AnnotationContent({ workflow, data, step, onNavigate }: PageProps & { d
                 min={1}
                 unit="×"
                 reference={reference.ambiguity_fold}
+              />
+              <RuledCheck
+                id="an_shared_type"
+                label="Name the shared type when related cell types tie"
+                help="When the only problem is a tie, and the tied cell types share one broader cell type (for example two kinds of CD4 T cell), that shared type is given instead of Unresolved. Not used when the shared type would be broader than our broad cell types (for example B cell vs plasma cell)."
+                checked={boxes.shared_type_on_tie}
+                onChange={(v) => set({ shared_type_on_tie: v })}
+                reference={referenceBoxes.shared_type_on_tie}
               />
             </MoreSection>
             <SettingsReset
@@ -864,7 +889,10 @@ function ClusterTable({
                 </td>
                 <td className="px-3 py-[11px]">
                   {c?.predicted_label ?? "–"}
-                  {c && c.status !== "confident" && (
+                  {c && c.status === "shared_type" && (
+                    <span className="block text-[13px] font-normal text-muted">shared by: {c.tied_with}</span>
+                  )}
+                  {c && c.status !== "confident" && c.status !== "shared_type" && (
                     <span className="block text-[13px] font-normal text-muted">
                       {c.status === "no_reference"
                         ? "no reference for this tissue yet"
@@ -956,6 +984,13 @@ function ChecksSideBySide({ results, row, final }: { results: Results; row: Clus
               <b className="text-[14px]">{row.predicted_label}</b>
               <span className="text-[13px] text-muted">
                 {row.overlap} of {row.n_markers} markers match
+              </span>
+            </>
+          ) : row.status === "shared_type" ? (
+            <>
+              <b className="text-[14px]">{row.predicted_label}</b>
+              <span className="text-[13px] text-muted">
+                a tie between {row.tied_with}: named the type they share
               </span>
             </>
           ) : row.status === "no_reference" ? (
@@ -1174,6 +1209,8 @@ function Evidence({
         <ChecksSideBySide results={results} row={row} final={final} />
       </PanelSection>
 
+      {results.compare[cluster] && <CompareCandidates compare={results.compare[cluster]} />}
+
       {candidates.length > 0 && (
         <PanelSection
           title="Marker check: best matches"
@@ -1225,13 +1262,7 @@ function Evidence({
                 </>
               )}
               {markers.length > 0 && (
-                <span className="mt-1 flex flex-wrap gap-1">
-                  {markers.map((g) => (
-                    <span key={g} className="rounded-none bg-chip px-[6px] py-[1px] font-mono text-[13px]">
-                      {g}
-                    </span>
-                  ))}
-                </span>
+                <MarkerChips genes={markers} sources={results.gene_sources[row.best_candidate ?? ""]} />
               )}
             </dd>
             <dt className="text-muted">Runner-up</dt>
@@ -1265,7 +1296,7 @@ function Evidence({
           </dl>
       </PanelSection>
 
-      <TopGenes results={results} cluster={cluster} final={final} candidates={candidates} />
+      {!results.compare[cluster] && <TopGenes results={results} cluster={cluster} final={final} candidates={candidates} />}
 
       {candidates.length > 0 && (
         // Open at first where the checks disagree or neither is confident (Low confidence), so the full table is in view.
@@ -1415,9 +1446,168 @@ function Caption({ children }: { children: ReactNode }) {
 function toBoxes(s: AnnotationSettings): AnnotationBoxes {
   return {
     celltypist_model: s.celltypist_model ?? "",
+    literature: (s.literature ?? []).join(","),
+    clean_literature: !!s.clean_literature,
+    literature_genes_only: !!s.literature_genes_only,
+    shared_type_on_tie: !!s.shared_type_on_tie,
     top_n_genes: String(s.top_n_genes),
     max_adj_p: String(s.max_adj_p),
     min_overlap: String(s.min_overlap),
     ambiguity_fold: String(s.ambiguity_fold),
   };
+}
+
+/** Short tags for the marker sources, shown after each matching gene when sources were merged. */
+const SOURCE_TAG: Record<string, string> = {
+  "CELLxGENE Census": "C",
+  "CellGuide canonical markers": "G",
+  "CellMarker 2.0": "M",
+};
+
+/** The matching marker genes as chips; with merged sources, each says where it came from. */
+function MarkerChips({ genes, sources }: { genes: string[]; sources: Record<string, { sources: string[]; via: string }> | undefined }) {
+  const used = new Set(genes.flatMap((g) => sources?.[g]?.sources ?? []));
+  const via = [...new Set(genes.map((g) => sources?.[g]?.via).filter(Boolean))] as string[];
+  return (
+    <span className="mt-1 flex flex-col gap-1">
+      <span className="flex flex-wrap gap-1">
+        {genes.map((g) => {
+          const s = sources?.[g];
+          return (
+            <span
+              key={g}
+              className="rounded-none bg-chip px-[6px] py-[1px] font-mono text-[13px]"
+              title={s ? `${s.sources.join(", ")}${s.via ? ` (from ${s.via})` : ""}` : undefined}
+            >
+              {g}
+              {s && (
+                <span className="ml-1 text-[12px] text-muted">
+                  {s.sources.map((x) => SOURCE_TAG[x] ?? x).join("")}
+                  {s.via ? "↑" : ""}
+                </span>
+              )}
+            </span>
+          );
+        })}
+      </span>
+      {sources && used.size > 0 && (
+        <span className="text-[12px] text-muted">
+          {[...used].map((x) => `${SOURCE_TAG[x] ?? x} = ${x}`).join(" · ")}
+          {via.length > 0 && ` · ↑ = listed for a broader type (${via.join(", ")})`}
+        </span>
+      )}
+    </span>
+  );
+}
+
+
+/** "Compare the candidates": each candidate's published defining genes and how they look in this cluster,
+ * beside the cluster's own top genes. Evidence for the review; it never changes the suggestion. */
+function CompareCandidates({ compare }: { compare: CompareCluster }) {
+  const pct = (x: number) => `${Math.round(100 * x)}%`;
+  const number = new Map(compare.candidates.map((c, i) => [c.name, i + 1]));
+  const badge = (n: number | undefined) => (
+    <span className="inline-flex size-[18px] flex-none items-center justify-center rounded-none bg-ink font-mono text-[12px] text-white">
+      {n}
+    </span>
+  );
+  const head = "py-2 text-[12px] font-bold tracking-[0.04em] text-muted uppercase";
+  const geneRow = (g: CompareGene, extra: ReactNode) => (
+    <tr key={g.gene} className="border-b border-line">
+      <td className="py-[6px] pr-2 font-mono text-[13px] font-bold whitespace-nowrap">
+        {g.gene}
+        {g.shared && <span className="ml-1 font-sans text-[12px] font-normal text-muted">shared</span>}
+      </td>
+      <td className="px-2 py-[6px] text-right font-mono text-[13px] whitespace-nowrap">
+        {pct(g.frac_in_cluster)} <span className="text-muted">vs {pct(g.frac_in_rest)}</span>
+      </td>
+      <td className="py-[6px] pl-2 text-[13px]">{extra}</td>
+    </tr>
+  );
+  return (
+    <PanelSection
+      title="Compare the candidates"
+      info={
+        <>
+          Left: each candidate's well-known defining genes (published lists from CellGuide), with the share of this
+          cluster's cells that express each one, vs the other cells. ✓ = among this cluster's top {compare.top_n} marker
+          genes, the list the marker check tests. Right: this cluster's own top genes and which candidates list them.
+          Evidence for your review; it doesn't change the suggestion.
+        </>
+      }
+    >
+      <p className="m-0 text-[14px]">
+        {compare.favored ? (
+          <>
+            The genes favor <b>{compare.favored}</b>
+            {compare.favored_over.length > 0 && <> over {compare.favored_over.join(" and ")}</>}.
+          </>
+        ) : (
+          "The genes don't clearly favor one candidate. Compare them below and decide in your review."
+        )}
+      </p>
+      <div className="mt-3 grid grid-cols-1 gap-5 xl:grid-cols-2">
+        <div className="flex flex-col gap-4">
+          <span className={head}>Known defining genes</span>
+          {compare.candidates.map((c) => (
+            <div key={c.name} className="flex flex-col gap-1">
+              <span className="flex items-start gap-2 text-[14px]">
+                {badge(number.get(c.name))}
+                <span>
+                  <b>{c.name}</b> <span className="text-[13px] text-muted">· {c.source}</span>
+                  {c.cell_type && c.cell_type !== c.name && <span className="block text-[13px] text-muted">as {c.cell_type}</span>}
+                  {c.via && <span className="block text-[13px] text-muted">genes listed for {c.via}</span>}
+                </span>
+              </span>
+              {c.n_shown === 0 ? (
+                <span className="text-[13px] text-muted">No published defining genes for this cell type.</span>
+              ) : (
+                <>
+                  <span className="text-[13px] text-body">
+                    {c.n_in_top} of {c.n_shown} high in this cluster
+                  </span>
+                  <table className="w-full border-collapse">
+                    <tbody>
+                      {c.genes.map((g) =>
+                        geneRow(
+                          g,
+                          g.in_top ? (
+                            <span className="font-bold text-ink" title={`rank ${g.rank} in this cluster`}>✓</span>
+                          ) : (
+                            <span className="text-muted">–</span>
+                          ),
+                        ),
+                      )}
+                    </tbody>
+                  </table>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-col gap-1">
+          <span className={head}>This cluster's top genes</span>
+          <table className="w-full border-collapse">
+            <tbody>
+              {compare.top_genes.map((g) =>
+                geneRow(
+                  g,
+                  g.listed_by && g.listed_by.length > 0 ? (
+                    <span className="flex gap-1" title={`Listed for ${g.listed_by.join(", ")}`}>
+                      {g.listed_by.map((n) => (
+                        <span key={n}>{badge(number.get(n))}</span>
+                      ))}
+                    </span>
+                  ) : (
+                    <span className="text-muted">none</span>
+                  ),
+                ),
+              )}
+            </tbody>
+          </table>
+          <span className="text-[13px] text-muted">Numbers = the candidates whose gene lists include it.</span>
+        </div>
+      </div>
+    </PanelSection>
+  );
 }

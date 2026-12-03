@@ -11,13 +11,14 @@ import { RunLog, SettingsRecord } from "./components/SidePanels";
 import { Sidebar } from "./components/Sidebar";
 import { Toast } from "./components/Toast";
 import { BUILT_STEPS, pageFromHash, type Page, type StepKey } from "./navigation";
-import type { AnnotationPayload, ConditionsPayload, MitoCheck, QcSuggestion, ClusterPayload, ExplorePayload, GenePayload, MarkersPayload, PreprocessPayload, PreviewPayload, QcPayload, ReductionPayload, WorkflowPayload } from "./types";
+import type { AnnotationPayload, ConditionsPayload, MitoCheck, QcSuggestion, ClusterPayload, ExplorePayload, GenePayload, MarkersPayload, NormalizedQcPayload, PreprocessPayload, PreviewPayload, QcPayload, ReductionPayload, WorkflowPayload } from "./types";
 import { AnnotationPage } from "./views/AnnotationPage";
 import { ClusteringPage } from "./views/ClusteringPage";
 import { ConditionsPage } from "./views/ConditionsPage";
 import { DataOverview } from "./views/DataOverview";
 import { ExplorePage } from "./views/ExplorePage";
 import { MarkersPage } from "./views/MarkersPage";
+import { NormalizedQualityControl } from "./views/NormalizedQualityControl";
 import { QualityControl } from "./views/QualityControl";
 import { ComingSoonPage, PreprocessingPage, ReductionPage } from "./views/StepPages";
 
@@ -26,7 +27,7 @@ export function App() {
   // inside a page would re-register the output each time the page reopens, and
   // shinyreact 0.1.0 doesn't release the old one cleanly ("Duplicate output IDs").
   const data = useShinyOutputValue<WorkflowPayload>("workflow");
-  const qc = useShinyOutputValue<QcPayload>("qc");
+  const qc = useShinyOutputValue<QcPayload | NormalizedQcPayload>("qc");
   const qcPreview = useShinyOutputValue<PreviewPayload | null>("qc_preview");
   const mitoCheck = useShinyOutputValue<MitoCheck | null>("mito_check");
   const qcSuggestion = useShinyOutputValue<QcSuggestion>("qc_suggestion");
@@ -91,6 +92,11 @@ export function App() {
       case "data_overview":
         return <DataOverview workflow={data} onNavigate={navigate} />;
       case "quality_control":
+        // Normalized values (the answer on Data Overview): genes per cell only, nothing filtered.
+        if (qc?.normalized)
+          return (
+            <NormalizedQualityControl qc={qc} step={data.steps.find((s) => s.key === "quality_control")} onNavigate={navigate} />
+          );
         return (
           <QualityControl
             qc={qc}

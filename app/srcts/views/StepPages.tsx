@@ -3,7 +3,8 @@
 import type { Data, Layout, Shape } from "plotly.js-dist-min";
 import { useMemo, useState } from "react";
 
-import { Note, RuledCheck, RuledField, RuledSelect } from "../components/fields";
+import { CsvDownload } from "../components/DownloadMenu";
+import { InfoBox, Note, RuledCheck, RuledField, RuledSelect } from "../components/fields";
 import { InfoTip } from "../components/InfoTip";
 import { MoreSection } from "../components/MoreSection";
 import { Tabs } from "../components/Tabs";
@@ -67,6 +68,12 @@ function PreprocessingContent({ workflow, data, step, onNavigate }: PageProps & 
         settings={
           <>
             <SectionTitle>Settings</SectionTitle>
+            {data.normalized ? (
+              // Normalized values (the answer on Data Overview): no normalization setting.
+              <InfoBox label="Normalization" className="text-[14px]">
+                {data.normalized.text}
+              </InfoBox>
+            ) : (
             <RuledField
               id="pp_target_sum"
               label="Counts per cell after normalization"
@@ -80,6 +87,7 @@ function PreprocessingContent({ workflow, data, step, onNavigate }: PageProps & 
               offLabel="Median of your cells"
               offText="median of your cells"
             />
+            )}
             <SubTitle>Highly variable genes · {data.fixed.hvg_flavor === "seurat" ? "Seurat" : data.fixed.hvg_flavor} method</SubTitle>
             <RuledSelect
               id="pp_hvg_method"
@@ -150,6 +158,7 @@ function PreprocessingContent({ workflow, data, step, onNavigate }: PageProps & 
               />
               </>
             )}
+            {!data.normalized && (
             <RuledCheck
               id="pp_regress"
               label={`Regress out ${data.fixed.regress_keys.join(" and ")}`}
@@ -158,6 +167,7 @@ function PreprocessingContent({ workflow, data, step, onNavigate }: PageProps & 
               onChange={(regress) => set({ regress })}
               reference={reference.regress}
             />
+            )}
             <MoreSection title="More settings" note={Number(boxes.max_value) === reference.max_value ? undefined : "changed"}>
               <RuledField
                 id="pp_max_value"
@@ -413,11 +423,14 @@ const METRICS: Record<Metric, string> = {
 
 function ReductionPlots({ results }: { results: NonNullable<ReductionPayload["results"]> }) {
   const integ = results.integration;
-  const [metric, setMetric] = useState<Metric>(integ ? "batch" : "total_counts");
-  const [view, setView] = useState<"umap" | "elbow">("umap");
   const cells = results.cells;
+  const [metric, setMetric] = useState<Metric>(integ ? "batch" : cells.total_counts ? "total_counts" : "n_genes");
+  const [view, setView] = useState<"umap" | "elbow" | "genes">("umap");
   const available = (Object.keys(METRICS) as Metric[]).filter(
-    (m) => (m !== "pct_mt" || cells.pct_mt !== null) && (m !== "batch" || integ !== null),
+    (m) =>
+      (m !== "pct_mt" || cells.pct_mt !== null) &&
+      (m !== "total_counts" || cells.total_counts !== null) && // not measured for normalized input
+      (m !== "batch" || integ !== null),
   );
 
   const elbow = useMemo(() => {
@@ -492,7 +505,7 @@ function ReductionPlots({ results }: { results: NonNullable<ReductionPayload["re
         } as Partial<Layout>,
       };
     }
-    const values = metric === "pct_mt" ? cells.pct_mt! : metric === "n_genes" ? cells.n_genes : cells.total_counts;
+    const values = metric === "pct_mt" ? cells.pct_mt! : metric === "n_genes" ? cells.n_genes : cells.total_counts!;
     return {
       data: [
         {
@@ -501,7 +514,7 @@ function ReductionPlots({ results }: { results: NonNullable<ReductionPayload["re
           x: results.umap.x,
           y: results.umap.y,
           text: cells.barcode,
-          customdata: cells.barcode.map((_, i) => [cells.n_genes[i], cells.total_counts[i], pct ? pct[i] : null]),
+          customdata: cells.barcode.map((_, i) => [cells.n_genes[i], cells.total_counts ? cells.total_counts[i] : null, pct ? pct[i] : null]),
           marker: {
             size: 4,
             color: values,
@@ -510,7 +523,8 @@ function ReductionPlots({ results }: { results: NonNullable<ReductionPayload["re
             colorbar: { title: { text: METRICS[metric], side: "right" }, thickness: 12, outlinewidth: 0 },
           },
           hovertemplate:
-            "<b>%{text}</b><br>Genes %{customdata[0]:,}<br>Counts %{customdata[1]:,.0f}" +
+            "<b>%{text}</b><br>Genes %{customdata[0]:,}" +
+            (cells.total_counts ? "<br>Counts %{customdata[1]:,.0f}" : "") +
             (pct ? "<br>% mito %{customdata[2]:.2f}" : "") +
             "<extra></extra>",
         },
@@ -529,6 +543,7 @@ function ReductionPlots({ results }: { results: NonNullable<ReductionPayload["re
       tabs={[
         { key: "umap", label: "UMAP" },
         { key: "elbow", label: "Elbow plot" },
+        { key: "genes", label: "Top genes per PC" },
       ]}
       active={view}
       onChange={setView}
@@ -551,7 +566,9 @@ function ReductionPlots({ results }: { results: NonNullable<ReductionPayload["re
         ) : undefined
       }
     >
-      {view === "umap" ? (
+      {view === "genes" ? (
+        <TopGenesPerPc results={results} />
+      ) : view === "umap" ? (
         <>
           {integ && <MixingSummary integ={integ} />}
           <p className="m-0 text-[13px] text-body">
@@ -694,5 +711,95 @@ export function ComingSoonPage({ workflow, stepKey, onNavigate }: PageProps & { 
       {step?.prerequisite && <Prerequisite title={step.prerequisite} text={step.prerequisite_text} onOpen={() => goTo(onNavigate, prerequisiteKey(workflow, step))} />}
       <Note dot="bg-off">This page is coming soon: the analysis behind it is built and validated, and its settings and results will appear here next.</Note>
     </div>
+  );
+}
+
+const POSITIVE = "#0d9488"; // teal: genes at the positive end
+const NEGATIVE = "#52525b"; // dark grey: genes at the negative end
+
+/** Each PC's genes with the largest weights at either end (like Scanpy's pl.pca_loadings), so users see
+ * what each PC separates. Display only; the weights come from the PCA. */
+function TopGenesPerPc({ results }: { results: NonNullable<ReductionPayload["results"]> }) {
+  const [pc, setPc] = useState(1);
+  const top = results.top_genes.find((t) => t.pc === pc) ?? results.top_genes[0];
+  const variance = (100 * (results.variance_ratio[top.pc - 1] ?? 0)).toFixed(1);
+  const chart = useMemo(() => {
+    // Positive end on top (largest first), negative end below (most negative last).
+    const rows = [...top.positive, ...[...top.negative].reverse()];
+    return {
+      data: [
+        {
+          type: "bar",
+          orientation: "h",
+          x: rows.map((g) => g.weight),
+          y: rows.map((g) => g.gene),
+          marker: { color: rows.map((g) => (g.weight >= 0 ? POSITIVE : NEGATIVE)) },
+          hovertemplate: "<b>%{y}</b><br>weight %{x:.3f}<extra></extra>",
+        },
+      ] as Data[],
+      layout: {
+        xaxis: { title: { text: `Weight on PC ${top.pc}` }, zeroline: true, zerolinecolor: "#111111", gridcolor: "#ececef" },
+        yaxis: { autorange: "reversed", automargin: true, tickfont: { family: "IBM Plex Mono, monospace", size: 12 } },
+        margin: { l: 90, r: 16, t: 16, b: 44 },
+        bargap: 0.25,
+      } as Partial<Layout>,
+    };
+  }, [top]);
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <label className="flex items-center gap-2 text-[14px]">
+          <span className="font-bold">Principal component</span>
+          <select
+            value={top.pc}
+            onChange={(e) => setPc(Number(e.target.value))}
+            className="rounded-none border border-field bg-white px-2 py-1 text-[14px]"
+          >
+            {results.top_genes.map((t) => (
+              <option key={t.pc} value={t.pc}>
+                PC {t.pc}
+                {t.pc === results.elbow_pc ? " (curve bends here)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <CsvDownload
+          name="Dimensionality Reduction top genes per PC"
+          columns={[
+            { key: "pc", header: "PC" },
+            { key: "end", header: "End" },
+            { key: "rank", header: "Rank" },
+            { key: "gene", header: "Gene" },
+            { key: "weight", header: "Weight" },
+          ]}
+          rows={() =>
+            results.top_genes.flatMap((t) => [
+              ...t.positive.map((g, i) => ({ pc: t.pc, end: "positive", rank: i + 1, gene: g.gene, weight: g.weight })),
+              ...t.negative.map((g, i) => ({ pc: t.pc, end: "negative", rank: i + 1, gene: g.gene, weight: g.weight })),
+            ])
+          }
+        />
+      </div>
+      <p className="m-0 text-[13px] text-body">
+        PC {top.pc} explains {variance}% of the variance. Teal genes are high in cells at one end of this PC, grey genes
+        in cells at the other end.{" "}
+        <InfoTip label="About gene weights">
+          Each PC is a weighted mix of the highly variable genes; a weight says how much a gene shapes the PC (the squared
+          weights add up to 1). The sign is arbitrary, and another run can flip it: what matters is which genes sit
+          together at the same end.
+        </InfoTip>
+      </p>
+      <PlotlyChart
+        data={chart.data}
+        layout={chart.layout}
+        height={520}
+        label={`Genes with the largest weights on PC ${top.pc}`}
+        download={{
+          name: `Dimensionality Reduction top genes PC ${top.pc}`,
+          title: `Genes with the largest weights on PC ${top.pc} (${variance}% of the variance)`,
+        }}
+      />
+    </>
   );
 }

@@ -1,5 +1,5 @@
-// Data Overview's "Confirm your data": the species and tissue of the sample (and an optional
-// description). Required before the analysis continues, because they decide which cell types Cell
+// Data Overview's "Confirm your data": what's in the file (raw counts or normalized values), the
+// species and tissue of the sample (and an optional description). Required before the analysis continues, because they decide which cell types Cell
 // Type Annotation compares. The demo's arrive confirmed from its metadata; uploads start empty,
 // with the species suggested from how the mitochondrial genes are named. The tissue is one of
 // CELLxGENE Census's tissues; those with a Census marker reference come first.
@@ -7,7 +7,17 @@ import { useShinyInput } from "@posit-dev/shinyreact";
 import { Check } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { clickCount, type CensusTissue, type Click, type MetadataInfo } from "../types";
+import {
+  clickCount,
+  type CensusTissue,
+  type Click,
+  type MetadataInfo,
+  type SamplesTableInfo,
+  type TableInfo,
+  type ValueSource,
+  type ValuesAnswer,
+  type ValuesInfo,
+} from "../types";
 import { InfoBox } from "./fields";
 import { InfoTip } from "./InfoTip";
 import { Button } from "./ui/button";
@@ -17,6 +27,21 @@ interface MetadataSend {
   tissue: string | null; // the Census tissue
   about: string;
   stage: string | null; // "adult", "developing" or null (not given)
+  values: ValuesAnswer; // what's in the file
+  where: string | null; // which matrix
+  logged: boolean | null; // normalized values: already log-transformed? (only when the numbers can't tell)
+  genes_in: "rows" | "columns" | Record<string, "rows" | "columns"> | null; // text tables: where the genes are (several samples: per sample)
+}
+
+/** The matrix to use for an answer: the suggested one if it fits, else the fitting one with most genes. */
+function matrixFor(v: ValuesInfo, answer: ValuesAnswer): string | null {
+  const fits = v.sources.filter((s) => (answer === "raw" ? s.gives_raw_counts : s.usable));
+  const suggested = fits.find((s) => s.where === v.suggested);
+  if (suggested && (answer === "raw" || !suggested.gives_raw_counts)) return suggested.where;
+  const preferred = answer === "normalized" ? fits.filter((s) => !s.gives_raw_counts) : fits;
+  const pool = preferred.length > 0 ? preferred : fits;
+  return pool.reduce<ValueSource | null>((best, s) => (best === null || s.n_genes > best.n_genes ? s : best), null)
+    ?.where ?? null;
 }
 
 export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
@@ -26,6 +51,18 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
   const [tissue, setTissue] = useState(meta.tissue ?? "");
   const [about, setAbout] = useState(meta.about ?? "");
   const [stage, setStage] = useState(meta.stage ?? "");
+  const v = meta.values;
+  const [answer, setAnswer] = useState<ValuesAnswer>(v?.current?.values ?? v?.suggested_values ?? "raw");
+  const [where, setWhere] = useState<string | null>(v?.current?.where ?? v?.suggested ?? null);
+  const [logged, setLogged] = useState<boolean | null>(v?.current?.logged ?? null);
+  // Text tables: where the genes are. One answer for a single file; per sample for several (only the unclear
+  // ones need an answer; the others start at what their names show).
+  const single = meta.table && !("by_sample" in meta.table) ? meta.table : null;
+  const perSample = meta.table && "by_sample" in meta.table ? meta.table : null;
+  const startLayouts = () =>
+    Object.fromEntries((perSample?.by_sample ?? []).map((t) => [t.sample, t.confirmed ?? t.detected ?? null]));
+  const [genesIn, setGenesIn] = useState<"rows" | "columns" | null>(single?.confirmed ?? single?.detected ?? null);
+  const [layouts, setLayouts] = useState<Record<string, "rows" | "columns" | null>>(startLayouts);
   const sent = useRef(false);
 
   // The server has accepted the confirmation when the metadata changes: close the form.
@@ -38,13 +75,22 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
 
   const needsTissue = meta.marker_species.includes(species);
   const censusTissues = meta.census_tissues[species] ?? [];
-  const ready = species !== "" && (!needsTissue || tissue !== "");
+  const source = v?.sources.find((s) => s.where === where) ?? null;
+  const needsLogged = answer === "normalized" && source !== null && source.logged === null;
+  const valuesReady = source !== null && (!needsLogged || logged !== null);
+  const layoutReady = single ? genesIn !== null : perSample ? Object.values(layouts).every((v) => v !== null) : true;
+  const ready = species !== "" && (!needsTissue || tissue !== "") && valuesReady && layoutReady;
 
   const startEditing = () => {
     setSpecies(meta.species ?? meta.suggested_species ?? "");
     setTissue(meta.tissue ?? "");
     setAbout(meta.about ?? "");
     setStage(meta.stage ?? "");
+    setAnswer(v?.current?.values ?? v?.suggested_values ?? "raw");
+    setWhere(v?.current?.where ?? v?.suggested ?? null);
+    setLogged(v?.current?.logged ?? null);
+    setGenesIn(single?.confirmed ?? single?.detected ?? null);
+    setLayouts(startLayouts());
     setEditing(true);
   };
   const confirm = () => {
@@ -56,6 +102,10 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
         tissue: needsTissue ? tissue : null,
         about,
         stage: stage || null,
+        values: answer,
+        where,
+        logged: needsLogged ? logged : null,
+        genes_in: single ? genesIn : perSample ? (layouts as Record<string, "rows" | "columns">) : null,
       },
     });
   };
@@ -69,6 +119,7 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
           <span className="flex min-w-0 flex-[1_1_360px] flex-col gap-[3px]">
             <span className="flex items-center gap-2 font-bold text-ink">
               <Check aria-hidden="true" size={16} strokeWidth={3} className="text-ok" /> {meta.text}
+              {v?.text ? ` · ${v.text}` : ""}
             </span>
             <span className="text-[13px] text-muted">
               {meta.confirmed_by === "dataset" ? "From the dataset's metadata." : "Confirmed by you."}
@@ -85,9 +136,36 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
       ) : (
         <div className="flex max-w-[760px] flex-col gap-4">
           <p className="m-0 text-[14px] text-body">
-            Fields marked <Required /> are required before the analysis can continue. They decide which cell types are
-            compared on Cell Type Annotation.
+            Fields marked <Required /> are required before the analysis can continue.
           </p>
+
+          {single && <LayoutField table={single} genesIn={genesIn} onChange={setGenesIn} />}
+          {perSample && (
+            <SamplesLayoutField
+              tables={perSample}
+              layouts={layouts}
+              onChange={(sample, g) => setLayouts({ ...layouts, [sample]: g })}
+            />
+          )}
+
+          {v && (
+            <ValuesField
+              info={v}
+              answer={answer}
+              where={where}
+              logged={logged}
+              onAnswer={(next) => {
+                setAnswer(next);
+                setWhere(matrixFor(v, next));
+                setLogged(null);
+              }}
+              onWhere={(next) => {
+                setWhere(next);
+                setLogged(null);
+              }}
+              onLogged={setLogged}
+            />
+          )}
 
           <div className="flex max-w-[420px] flex-col gap-[6px]">
             <span className="text-[14px] leading-snug">
@@ -197,7 +275,7 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
 
           <div className="flex flex-wrap items-center gap-3">
             <Button disabled={!ready} onClick={confirm}>
-              Confirm species and tissue
+              Confirm your data
             </Button>
             {meta.confirmed && (
               <Button variant="secondary" onClick={() => setEditing(false)}>
@@ -206,7 +284,17 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
             )}
             {!ready && (
               <span className="text-[13px] text-muted">
-                {species === "" ? "Choose the species." : "Choose the tissue."}
+                {!layoutReady
+                  ? perSample
+                    ? "Say whether genes are in the rows or the columns of each table."
+                    : "Say whether genes are in the rows or the columns."
+                  : !valuesReady
+                  ? source === null
+                    ? "Choose what's in the file."
+                    : "Say whether the values are already log-transformed."
+                  : species === ""
+                    ? "Choose the species."
+                    : "Choose the tissue."}
               </span>
             )}
           </div>
@@ -219,6 +307,222 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
         </p>
       )}
     </section>
+  );
+}
+
+/** Text tables: whether genes are in the rows or the columns. Pre-selected when the names show it;
+ * otherwise the user must say (analyst, 2026-11-29). A different answer reads the table again. */
+function LayoutField({
+  table,
+  genesIn,
+  onChange,
+}: {
+  table: TableInfo;
+  genesIn: "rows" | "columns" | null;
+  onChange: (genesIn: "rows" | "columns") => void;
+}) {
+  return (
+    <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+      <legend className="float-left w-full p-0 text-[14px] leading-snug">
+        <span className="font-bold">
+          Genes are in <Required />
+        </span>{" "}
+        <InfoTip label="About the table's layout">
+          A count table or Matrix Market file has one row per gene and one column per cell, or the other way round. A
+          table's first column holds the row names and its first line the column names.
+        </InfoTip>
+      </legend>
+      <div className="flex flex-wrap gap-x-6 gap-y-1 text-[14px]" role="radiogroup">
+        {(["rows", "columns"] as const).map((g) => (
+          <label key={g} className="flex items-center gap-2">
+            <input type="radio" name="meta_genes_in" checked={genesIn === g} onChange={() => onChange(g)} className="accent-ink" />
+            {g === "rows" ? "Rows (one column per cell)" : "Columns (one row per cell)"}
+            {table.detected === g && <span className="text-[13px] text-muted">(detected)</span>}
+          </label>
+        ))}
+      </div>
+      <span className="text-[13px] text-muted">
+        {table.detected ? `Detected because ${table.reason}.` : `Couldn't tell from the names: ${table.reason}. Please say.`}
+        {genesIn !== null && genesIn !== table.current && " The table is read again this way when you confirm."}
+      </span>
+      {table.annotation_columns.length > 0 && (
+        <span className="text-[13px] text-muted">
+          Text columns kept as annotations, not values: {table.annotation_columns.join(", ")}.
+        </span>
+      )}
+    </fieldset>
+  );
+}
+
+/** Several samples: where the genes are in each sample's table. Tables whose names show it are
+ * pre-selected; the others must be answered (analyst, 2026-11-30: asked per file). */
+function SamplesLayoutField({
+  tables,
+  layouts,
+  onChange,
+}: {
+  tables: SamplesTableInfo;
+  layouts: Record<string, "rows" | "columns" | null>;
+  onChange: (sample: string, genesIn: "rows" | "columns") => void;
+}) {
+  return (
+    <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+      <legend className="float-left w-full p-0 text-[14px] leading-snug">
+        <span className="font-bold">
+          Genes are in <Required />
+        </span>{" "}
+        <InfoTip label="About the tables' layout">
+          Each table has one row per gene and one column per cell, or the other way round. Tables whose names show it are
+          filled in; say it for the others.
+        </InfoTip>
+      </legend>
+      <table className="max-w-[640px] border-collapse text-[14px]">
+        <tbody>
+          {tables.by_sample.map((t) => (
+            <tr key={t.sample} className="border-b border-line">
+              <th scope="row" className="py-[6px] pr-4 text-left font-semibold">
+                {t.sample}
+              </th>
+              {(["rows", "columns"] as const).map((g) => (
+                <td key={g} className="py-[6px] pr-4">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="radio"
+                      name={`meta_genes_in_${t.sample}`}
+                      checked={layouts[t.sample] === g}
+                      onChange={() => onChange(t.sample, g)}
+                      className="accent-ink"
+                    />
+                    {g === "rows" ? "Rows" : "Columns"}
+                    {t.detected === g && <span className="text-[13px] text-muted">(detected)</span>}
+                  </label>
+                </td>
+              ))}
+              <td className="py-[6px] text-[13px] text-muted">{t.detected ? "" : "Couldn't tell from the names"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </fieldset>
+  );
+}
+
+/** "What's in the file?": raw counts or normalized values, which matrix, and (when the numbers
+ * can't tell) whether normalized values are already log-transformed. Starts at the suggestion. */
+function ValuesField({
+  info,
+  answer,
+  where,
+  logged,
+  onAnswer,
+  onWhere,
+  onLogged,
+}: {
+  info: ValuesInfo;
+  answer: ValuesAnswer;
+  where: string | null;
+  logged: boolean | null;
+  onAnswer: (answer: ValuesAnswer) => void;
+  onWhere: (where: string) => void;
+  onLogged: (logged: boolean) => void;
+}) {
+  const fits = info.sources.filter((s) => (answer === "raw" ? s.gives_raw_counts : s.usable));
+  const source = info.sources.find((s) => s.where === where) ?? null;
+  const samples = Object.entries(info.kind_by_sample);
+  return (
+    <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+      <legend className="float-left w-full p-0 text-[14px] leading-snug">
+        <span className="font-bold">
+          What's in the file? <Required />
+        </span>{" "}
+        <InfoTip label="About what's in the file">
+          Raw counts run every step. Normalized values skip Quality Control's filtering and the normalization; steps that
+          need counts (the gene test in Compare Conditions) are switched off.
+        </InfoTip>
+      </legend>
+      <div className="flex flex-wrap gap-x-6 gap-y-1 text-[14px]" role="radiogroup">
+        {(["raw", "normalized"] as const).map((a) => (
+          <label key={a} className="flex items-center gap-2">
+            <input
+              type="radio"
+              name="meta_values"
+              checked={answer === a}
+              onChange={() => onAnswer(a)}
+              className="accent-ink"
+            />
+            {a === "raw" ? "Raw counts" : "Normalized values"}
+            {info.suggested_values === a && <span className="text-[13px] text-muted">(suggested)</span>}
+          </label>
+        ))}
+      </div>
+
+      {fits.length === 0 ? (
+        <span className="text-[13px] font-bold text-accent-text">
+          ▲ No raw counts in this file: its values aren't whole numbers. Choose Normalized values.
+        </span>
+      ) : (
+        <>
+          {(fits.length > 1 || where !== "X") && (
+            <div className="flex max-w-[420px] flex-col gap-[6px]">
+              <label htmlFor="meta_where" className="text-[13px] text-muted">
+                Taken from
+              </label>
+              <select
+                id="meta_where"
+                value={where ?? ""}
+                onChange={(e) => onWhere(e.target.value)}
+                className="rounded-none border border-field bg-white px-[10px] py-2 text-[14px]"
+              >
+                {fits.map((s) => (
+                  <option key={s.where} value={s.where}>
+                    {s.label} ({s.n_genes.toLocaleString("en-US")} genes)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {source && (
+            <span className="text-[13px] text-muted">
+              Found in {source.label.charAt(0).toLowerCase() + source.label.slice(1)}: {source.detail}.
+            </span>
+          )}
+          {source && answer === "normalized" && source.gives_raw_counts && (
+            <span className="text-[13px] font-bold text-accent-text">
+              ▲ These values are whole numbers, which looks like raw counts.
+            </span>
+          )}
+          {source && answer === "normalized" && source.logged === null && (
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-[14px]" role="radiogroup">
+              <span>
+                Already log-transformed? <Required />
+              </span>
+              {[true, false].map((value) => (
+                <label key={String(value)} className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="meta_logged"
+                    checked={logged === value}
+                    onChange={() => onLogged(value)}
+                    className="accent-ink"
+                  />
+                  {value ? "Yes" : "No"}
+                </label>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {info.notes.map((note) => (
+        <span key={note} className="text-[13px] text-muted">
+          {note}
+        </span>
+      ))}
+      {samples.length > 1 && (
+        <span className="text-[13px] text-muted">
+          Each sample: {samples.map(([name, kind]) => `${name}: ${kind.toLowerCase()}`).join("; ")}.
+        </span>
+      )}
+    </fieldset>
   );
 }
 

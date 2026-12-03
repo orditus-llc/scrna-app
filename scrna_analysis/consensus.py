@@ -84,7 +84,7 @@ def combine(marker_clusters: pd.DataFrame, marker_broad: Mapping[str, str],
     rows = []
     for m in marker_clusters.to_dict("records"):
         cluster = str(m["cluster"])
-        marker_ok = m["status"] == "confident"
+        marker_ok = m["status"] in ("confident", "shared_type")  # annotation.CONFIDENT_STATUSES
         marker_label = m["predicted_label"] if marker_ok else None
         marker_broad_type = marker_broad.get(marker_label, OWN_LABEL) if marker_ok else None
 

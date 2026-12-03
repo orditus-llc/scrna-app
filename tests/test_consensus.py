@@ -229,7 +229,8 @@ def test_the_stage_picks_the_celltypist_model(raw_data_path):
     assert ct.suggest_model("mouse", "brain") == "Mouse_Whole_Brain.pkl"
     assert ct.suggest_model("mouse", "brain", "developing") == "Developing_Mouse_Brain.pkl"
     assert ct.suggest_model("human", "blood", "developing") == "Immune_All_Low.pkl"  # no developing model: the usual one
-    assert payloads.metadata_from_browser({"species": "mouse", "tissue": "brain", "stage": "developing"})[3] == "developing"
+    assert payloads.metadata_from_browser({"species": "mouse", "tissue": "brain", "stage": "developing",
+                                           "values": "raw"})[3] == "developing"
     with pytest.raises(payloads.InputError, match="adult or developing"):
         payloads.metadata_from_browser({"species": "mouse", "tissue": "brain", "stage": "teenage"})
     run = AnalysisRun(raw_data_path, DEFAULT_PARAMS, require_metadata=True)

@@ -194,12 +194,39 @@ def normalized_for_celltypist(counts: ad.AnnData) -> ad.AnnData:
     return x
 
 
+def prepared_from_normalized(values: ad.AnnData, logged: bool,
+                             target_total: float | None) -> tuple[ad.AnnData, str | None]:
+    """Already-normalized values brought to what the models expect (10,000 per cell, log1p), and a
+    note when that can't be done exactly.
+
+    With a known per-cell total the conversion is exact: undo the log if there is one, rescale each
+    value by 10,000 / total, log1p. Without one (cells add up to different totals, e.g. genes were
+    removed after normalizing), not-logged values are normalized again over the genes present, and
+    logged values are used as they are; both give a note."""
+    x = ad.AnnData(X=values.X.copy(), obs=pd.DataFrame(index=values.obs_names), var=pd.DataFrame(index=values.var_names))
+    x.X = x.X.astype(np.float64)
+    if target_total:
+        if logged:
+            x.X = x.X.expm1() if hasattr(x.X, "expm1") else np.expm1(x.X)
+        x.X = x.X * (TARGET_SUM / target_total)
+        sc.pp.log1p(x)
+        return x, None
+    if not logged:
+        sc.pp.normalize_total(x, target_sum=TARGET_SUM)
+        sc.pp.log1p(x)
+        return x, ("Your normalized values don't add up to the same total in every cell, so they were normalized again "
+                   "to 10,000 per cell for CellTypist; its answers may differ slightly from those on raw counts.")
+    return x, ("CellTypist's models expect values normalized to 10,000 per cell and log-transformed; how your values "
+               "were normalized can't be told from them, so they were used as they are and its answers are less reliable.")
+
+
 def predict(counts: ad.AnnData, clusters: pd.Series, model_name: str,
-            folder: str | Path = MODEL_DIR) -> tuple[pd.DataFrame, CellTypistSummary]:
+            folder: str | Path = MODEL_DIR, normalized: dict | None = None) -> tuple[pd.DataFrame, CellTypistSummary]:
     """CellTypist's answer per cell and per cluster (majority vote over the given clusters).
 
     `counts`: raw counts of the clustered cells (all genes kept after QC); `clusters`: each cell's
-    cluster, same cells in the same order. Returns a per-cell table (cell label, the cluster's
+    cluster, same cells in the same order. For already-normalized input, `counts` holds those values
+    and `normalized` = {"logged": bool, "target_total": float | None} (see `prepared_from_normalized`). Returns a per-cell table (cell label, the cluster's
     majority label) and the per-cluster summary: the majority label, its share of the cluster's cells,
     the mean probability CellTypist gave that label in the cluster, and the runner-up."""
     import logging
@@ -210,7 +237,11 @@ def predict(counts: ad.AnnData, clusters: pd.Series, model_name: str,
     if list(counts.obs_names) != list(clusters.index.astype(str)):
         raise CellTypistError("The raw counts and the clusters don't line up; re-run the steps from Filtering.")
     model, record = load_model(model_name, folder)
-    data = normalized_for_celltypist(counts)
+    prep_note = None
+    if normalized is None:
+        data = normalized_for_celltypist(counts)
+    else:
+        data, prep_note = prepared_from_normalized(counts, normalized["logged"], normalized.get("target_total"))
     features = np.asarray(model.features)
     matched = int(np.isin(features, data.var_names).sum())
     if matched == 0:
@@ -236,7 +267,7 @@ def predict(counts: ad.AnnData, clusters: pd.Series, model_name: str,
                      "mean_probability": float(probabilities.loc[in_cluster, label].mean()),
                      "runner_up": runner[0] if runner else None,
                      "runner_up_share": float(shares[runner[0]]) if runner else None})
-    notes = []
+    notes = [prep_note] if prep_note else []
     share = matched / len(features)
     if share < LOW_GENE_MATCH:
         notes.append(f"Only {matched:,} of the model's {len(features):,} genes ({100 * share:.0f}%) are in this dataset, "

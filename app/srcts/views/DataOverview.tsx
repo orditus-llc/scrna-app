@@ -11,7 +11,7 @@ import { InfoTip } from "../components/InfoTip";
 import { InfoBox } from "../components/fields";
 import { StepHeader } from "../components/StepPage";
 import { Button } from "../components/ui/button";
-import { ACCEPTED_FILES, acceptedEnding, uploadFilesToShiny, uploadToShiny } from "../lib/shinyUpload";
+import { fileProblem, PICKABLE_FILES, uploadFilesToShiny, uploadToShiny } from "../lib/shinyUpload";
 import { cn } from "../lib/utils";
 import { goTo, type Page } from "../navigation";
 import { clickCount, type Click, type WorkflowPayload } from "../types";
@@ -32,7 +32,7 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
   // Each click sends a new count; the server ignores the initial 0 (see app.py).
   const [demoClicks, setDemoClicks] = useShinyInput<number>("load_demo", 0);
   const [demoSamplesClicks, setDemoSamplesClicks] = useShinyInput<number>("load_demo_samples", 0);
-  const [samplesClick, setSamplesClick] = useShinyInput<Click<{ samples: { name: string; condition: string }[] }>>("load_samples", 0);
+  const [samplesClick, setSamplesClick] = useShinyInput<Click<{ samples: { name: string; condition: string; donor: string; batch: string }[] }>>("load_samples", 0);
   const [pending, setPending] = useState<PendingSample[] | null>(null); // several files chosen, being named
   const fileInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState<Busy>(null);
@@ -55,13 +55,13 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
 
   function chooseFiles(files: File[]) {
     setProblem(null);
-    const unsupported = files.find((f) => !acceptedEnding(f.name));
-    if (unsupported) {
-      setProblem(`'${unsupported.name}' isn't a supported format. Use an AnnData (.h5ad) or 10x Genomics (.h5) file.`);
+    const problemFile = files.map((f) => fileProblem(f.name)).find((p) => p !== null);
+    if (problemFile) {
+      setProblem(problemFile);
       return;
     }
     if (files.length === 1) choose({ kind: "file", file: files[0] });
-    else setPending(files.map((file) => ({ file, name: sampleNameFromFile(file.name), condition: "" })));
+    else setPending(files.map((file) => ({ file, name: sampleNameFromFile(file.name), condition: "", donor: "", batch: "" })));
   }
 
   function choose(choice: Choice) {
@@ -93,7 +93,14 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
         setPending(null);
         setSamplesClick({
           n: clickCount(samplesClick) + 1,
-          settings: { samples: choice.samples.map((s) => ({ name: s.name.trim(), condition: s.condition.trim() })) },
+          settings: {
+            samples: choice.samples.map((s) => ({
+              name: s.name.trim(),
+              condition: s.condition.trim(),
+              donor: s.donor.trim(),
+              batch: s.batch.trim(),
+            })),
+          },
         });
       } catch (e) {
         setBusy(null);
@@ -123,7 +130,16 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
             <Button variant={loaded ? "secondary" : "primary"} disabled={busy !== null} onClick={() => fileInput.current?.click()}>
               <Upload aria-hidden="true" size={15} /> Choose a file…
             </Button>
-            <span className="text-[13px] text-muted">.h5ad or 10x .h5 · choose several for several samples</span>
+            <span className="flex items-center gap-1 text-[13px] text-muted">
+              Common single-cell formats · several files = several samples
+              <InfoTip label="About the file formats">
+                AnnData (.h5ad); 10x Genomics (.h5); a text table of counts or normalized values (.csv, .tsv, .txt, also
+                .gz); Loom (.loom); MuData (.h5mu, its gene expression part); a Seurat or SingleCellExperiment object
+                saved from R (.rds, .RData); or, as one .zip or .tar.gz, a Matrix Market
+                folder (such as Cell Ranger&apos;s filtered_feature_bc_matrix) or an AnnData Zarr store. Sequencing reads
+                (FASTQ, BAM) must be aligned and counted first.
+              </InfoTip>
+            </span>
           </div>
           <span className="pb-5 text-[13px] text-muted">or</span>
           <div className="flex items-center gap-2 pb-5">
@@ -148,7 +164,7 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
           <input
             ref={fileInput}
             type="file"
-            accept={ACCEPTED_FILES.join(",")}
+            accept={PICKABLE_FILES.join(",")}
             multiple
             className="hidden"
             aria-label="Choose data files"
@@ -232,10 +248,11 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
             <dd className="m-0">{d.file_format}</dd>
             <dt className="text-muted">Cells × genes</dt>
             <dd className="m-0">
-              <b>{fmt(d.n_cells)} × {fmt(d.n_genes)}</b> <span className="text-muted">(raw counts: whole numbers, not normalized)</span>
+              <b>{fmt(d.n_cells)} × {fmt(d.n_genes)}</b>
+              {d.values_text && <span className="text-muted"> ({d.values_text.toLowerCase()})</span>}
             </dd>
             <dt className="text-muted">Checks</dt>
-            <dd className="m-0">counts are whole numbers ≥ 0 · cell and gene names are unique</dd>
+            <dd className="m-0">no missing values · cell and gene names are unique</dd>
             <dt className="text-muted">Mitochondrial genes</dt>
             <dd className="m-0">
               {d.mito_matches.length > 0 ? (
@@ -277,7 +294,7 @@ export function DataOverview({ workflow, onNavigate }: { workflow: WorkflowPaylo
           ) : step.confirmation ? (
             <span className="text-body">{step.confirmation}</span>
           ) : loaded && !confirmed ? (
-            <span className="font-bold text-accent-text">Confirm the species and tissue to continue.</span>
+            <span className="font-bold text-accent-text">Confirm your data to continue.</span>
           ) : (
             <span className="text-body">No data loaded yet. Upload a file or use the demo data.</span>
           )

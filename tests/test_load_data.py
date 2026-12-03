@@ -109,16 +109,28 @@ def test_input_file_is_not_modified(tmp_path):
 @pytest.mark.parametrize(
     "X, message",
     [
-        (np.array([[1.0, 0.5], [2.0, 3.0]]), "non-integer"),
-        (np.array([[1.0, -1.0], [2.0, 3.0]]), "negative"),
+        (np.array([[1.0, -1.0], [2.0, 3.0]]), "scaled values"),
         (np.array([[1.0, np.nan], [2.0, 3.0]]), "NaN"),
-        (np.zeros((2, 2)), "All counts are zero"),
+        (np.zeros((2, 2)), "All values are zero"),
     ],
-    ids=["normalized", "negative", "nan", "all-zero"],
+    ids=["negative", "nan", "all-zero"],
 )
-def test_rejects_non_count_data(tmp_path, X, message):
+def test_rejects_unusable_data(tmp_path, X, message):
     with pytest.raises(InputValidationError, match=message):
         load_h5ad(_write(tmp_path, X))
+
+
+def test_decimals_are_loaded_and_recognized(tmp_path):
+    """Since 2026-11-25, values that aren't whole numbers are loaded; the user then says what they are."""
+    adata, summary = load_h5ad(_write(tmp_path, np.array([[1.0, 0.5], [2.0, 3.0]])))
+    assert summary.values.source("X").kind != "raw_counts"
+    assert summary.values.suggested == "X"
+
+
+def test_validate_raw_counts_still_refuses_decimals():
+    """Preprocessing's own check (normalizing needs raw counts) is unchanged."""
+    with pytest.raises(InputValidationError, match="non-integer"):
+        validate_raw_counts(ad.AnnData(np.array([[1.0, 0.5], [2.0, 3.0]])))
 
 
 @pytest.mark.filterwarnings(DUPLICATE_NAMES_WARNING)
@@ -170,9 +182,9 @@ def test_format_comes_from_the_original_file_name(mouse_10x_path, tmp_path):
 
 
 def test_unsupported_format_is_explained(tmp_path):
-    path = tmp_path / "counts.csv"
+    path = tmp_path / "counts.xlsx"  # (.csv is read since 2026-11-29)
     path.write_text("cell,gene\n")
-    with pytest.raises(InputValidationError, match=r"'counts.csv' isn't a supported format\. Use AnnData"):
+    with pytest.raises(InputValidationError, match=r"'counts.xlsx' isn't a supported format\. Use AnnData"):
         load_dataset(path)
 
 

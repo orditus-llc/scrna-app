@@ -38,13 +38,14 @@ from typing import Any, Callable
 import anndata as ad
 import pandas as pd
 
-from scrna_analysis import (annotation, broad_types, celltypist_models, census_markers, clustering, conditions,
+from scrna_analysis import (annotation, broad_types, marker_sources, input_values, text_tables, celltypist_models, census_markers, clustering, conditions,
                             consensus, dim_reduction, integration, load_data, marker_db, markers, preprocessing, qc,
                             review)
 from scrna_analysis.params import (
     DEFAULT_PARAMS,
     AnalysisParams,
     AnnotationParams,
+    CensusMarkerParams,
     ConditionParams,
     FilterParams,
     HVGParams,
@@ -88,8 +89,10 @@ RECORD_KEY = "orditus"  # adata.uns entry holding the record (JSON text, h5ad-sa
 # 8: annotation "celltypist", 2026-11-12; 9: PanglaoDB removed: metadata has no "tissues", annotation
 # settings have no PanglaoDB selection or census "use", 2026-11-12; 10: annotation "consensus" settings
 # and the final label per cluster (Step B); metadata "stage" (adult / developing), 2026-11-13; 11: "conditions"
-# settings and "comparison" (Compare Conditions), 2026-11-16).
-RECORD_FORMAT = 11
+# settings and "comparison" (Compare Conditions), 2026-11-16; 12: metadata "values" (raw counts or normalized
+# values, and where in the file), 2026-11-25; 13: metadata "genes_in" for text tables, 2026-11-29; 14: annotation
+# setting "literature" and the merged marker reference ("sources", "merge"), 2026-12-02).
+RECORD_FORMAT = 14
 MAX_ABOUT_LENGTH = 300  # the metadata's free-text description of the sample
 PACKAGES = (
     "scanpy", "anndata", "numpy", "scipy", "pandas", "scikit-learn", "statsmodels",
@@ -147,6 +150,8 @@ class AnalysisRun:
         if self.sample_files and not self.file_name:
             self.file_name = f"{len(self.sample_files)} samples"
         self.census_dir = Path(census_dir)  # the Census marker tables (built ahead of time)
+        # The literature marker lists (downloaded ahead of time; merged with Census when chosen).
+        self.cellguide_dir, self.cellmarker_dir = marker_sources.CELLGUIDE_DIR, marker_sources.CELLMARKER_DIR
         self.ontology_path = Path(ontology_path)  # the Cell Ontology (which Census types are related)
         self.celltypist_dir = Path(celltypist_dir)  # CellTypist's downloaded models
         # What is known about the sample: {"species": "human", "tissue": "blood", "about": "..."}.
@@ -157,6 +162,9 @@ class AnalysisRun:
         if self.metadata:
             self.metadata.update(confirmed_by="dataset", confirmed_at=None)
         self.require_metadata = require_metadata  # stages after load wait for confirmed metadata
+        # What each matrix in the loaded file holds (set by load()); the metadata's "values" says
+        # which one is analyzed (`input_values`).
+        self._file_values: input_values.FileValues | None = None
         self.params = _with_metadata(params, self.metadata)  # the settings in use (updated by stages)
         self.history: list[dict[str, Any]] = []  # one entry per stage run, in order
         self._results: dict[str, StageResult] = {}  # checkpoints of completed stages
@@ -168,6 +176,33 @@ class AnalysisRun:
         self.comparison: dict[str, Any] | None = None
 
     # --- Where things stand ---------------------------------------------------------------
+
+    @property
+    def values_choice(self) -> dict[str, Any] | None:
+        """Which values are analyzed: {values: "raw" | "normalized", where, kind, logged}. The
+        confirmed (or dataset-supplied) answer, else the suggestion; None before loading or when
+        nothing can be suggested."""
+        if self.metadata.get("values"):
+            return self.metadata["values"]
+        if self._file_values is None:
+            return None
+        choice = input_values.default_choice(self._file_values)
+        return {k: v for k, v in choice.items() if k != "warning"} if choice else None
+
+    @property
+    def normalized_input(self) -> bool:
+        """True when the analyzed values are already normalized (the answer to "What's in the file?"):
+        Quality Control only counts genes per cell, Filtering removes nothing, Preprocessing doesn't
+        normalize, and steps that need raw counts are switched off."""
+        choice = self.values_choice
+        return bool(choice and choice["values"] == input_values.NORM)
+
+    def _normalized_info(self) -> dict[str, Any]:
+        """For normalized input: {"logged", "target_total"} (the per-cell total found in the values, or None)."""
+        choice = self.values_choice
+        sources = self._results["load"].summary["values"]["sources"]
+        target = next((s["target_total"] for s in sources if s["where"] == choice["where"]), None)
+        return {"logged": bool(choice["logged"]), "target_total": target}
 
     @property
     def metadata_confirmed(self) -> bool:
@@ -201,7 +236,8 @@ class AnalysisRun:
         return self._results[stage]
 
     def filtered_counts(self) -> ad.AnnData:
-        """Raw counts for all genes that passed filtering (the Filter checkpoint).
+        """Raw counts for all genes that passed filtering (the Filter checkpoint). For normalized
+        input (`normalized_input`), the normalized values instead.
 
         Later stages keep only highly variable genes in `layers["counts"]`; this keeps the
         full-gene counts available (CLAUDE.md, AnnData conventions, option A).
@@ -249,7 +285,7 @@ class AnalysisRun:
         """
         position = STAGES.index(stage)
         if position > 0 and self.require_metadata and not self.metadata_confirmed:
-            raise PipelineError("Confirm the species and tissue on Data Overview first.")
+            raise PipelineError("Confirm your data on Data Overview first.")
         missing = [s for s in STAGES[:position] if s not in self._results]
         if missing:
             raise PipelineError(
@@ -295,11 +331,15 @@ class AnalysisRun:
     # --- The eight stages (each calls an already-validated module) -------------------------
 
     def load(self) -> StageResult:
-        """Stage 1: open the data file and check it holds raw counts."""
+        """Stage 1: open the data file, check it, and take the values to analyze (the confirmed
+        choice, else the suggested matrix; see `input_values`)."""
         def compute(_, params):
             samples, sample_notes = (), ()
+            wanted = (self.metadata.get("values") or {}).get("where")
+            genes_in = self.metadata.get("genes_in")  # text tables: the user's answer (rows / columns)
             if self.sample_files:
-                adata, s = load_data.load_samples(self.sample_files)
+                adata, s = load_data.load_samples(self.sample_files, wanted, genes_in)
+                where = s.values_used
                 # Each sample with its file's fingerprint (its stored path isn't recorded: uploads are temporary).
                 samples = tuple({**{k: v for k, v in x.items() if k != "path"}, "sha256": file_sha256(x["path"])}
                                 for x in s.samples)
@@ -307,24 +347,45 @@ class AnalysisRun:
             elif self.data_path is None:
                 raise PipelineError("No data file has been chosen yet.")
             else:
-                adata, s = load_data.load_dataset(self.data_path, self.file_name)
+                adata, s = load_data.load_dataset(self.data_path, self.file_name, genes_in)
+                where = wanted or s.values.suggested
+                if where not in {x.where for x in s.values.sources}:
+                    raise PipelineError(f"This file has no matrix called '{where}'.")
+                adata = input_values.values_from(adata, where)  # the values to analyze
                 sha256 = file_sha256(self.data_path)
                 if self.sample_columns:
                     adata, samples, sample_notes = load_data.samples_from_column(
                         adata, self.sample_columns["sample"], self.sample_columns.get("condition"), self.file_name)
             summary = {
-                "n_cells": s.n_cells,
-                "n_genes": s.n_genes,
+                "n_cells": adata.n_obs,  # the values analyzed (another matrix can have more genes)
+                "n_genes": adata.n_vars,
                 "n_duplicate_gene_names": s.n_duplicate_gene_names,
                 "file_format": s.file_format,
                 "notes": list(s.notes) + list(sample_notes),
                 "input_sha256": sha256,  # several files: a fingerprint of all of them, in order
+                "values": _values_summary(s.values, where),
             }
+            if s.table is not None:  # text tables: how the table was read
+                summary["table"] = _table_summary(s.table)
+            if s.tables_by_sample:  # several samples: how each sample's table was read (asked per file)
+                summary["table"] = {"by_sample": {name: _table_summary(t) for name, t in s.tables_by_sample.items()}}
+            if s.kind_by_sample:
+                summary["values"]["kind_by_sample"] = dict(s.kind_by_sample)
             if samples:  # only with several samples, so a single dataset's record is as before
                 summary["samples"] = [dict(x) for x in samples]
                 summary["n_genes_not_in_all_samples"] = s.n_genes_not_in_all_samples
             return adata, summary, (s,)
-        return self._run("load", {}, compute)
+        result = self._run("load", {}, compute)
+        self._file_values = result.details[0].values
+        given = self.metadata.get("values")
+        if given and "kind" not in given:  # supplied with the dataset: check it against the file now
+            try:
+                checked = input_values.check_choice(self._file_values, given.get("values"), given.get("where"),
+                                                    given.get("logged"))
+            except input_values.ValuesError as problem:
+                raise PipelineError(f"The dataset's metadata doesn't fit the file: {problem}") from None
+            self.metadata["values"] = {k: v for k, v in checked.items() if k != "warning"}
+        return result
 
     def compute_qc_metrics(self, qc_params: QCParams | None = None,
                            suggest_params: SuggestionParams | None = None) -> StageResult:
@@ -339,6 +400,18 @@ class AnalysisRun:
         % mitochondrial filter is switched off (max_pct_counts_mt=None). Recorded in the
         stage summary, never done silently.
         """
+        choice = self.values_choice
+        if choice is None and "load" in self._results:
+            raise PipelineError("Confirm what's in the file (raw counts or normalized values) on Data Overview first.")
+        if choice is not None and choice["values"] == input_values.NORM:
+            # Already-normalized values: only genes per cell is still exact (analyst, 2026-11-25), shown for
+            # information; nothing is suggested or filtered.
+            def compute_normalized(adata, params):
+                out = qc.count_genes_per_cell(adata)
+                genes = out.obs["n_genes_by_counts"]
+                return out, {"skipped": "normalized", "n_mito_genes": 0, "mito_qc_available": False, "warnings": [],
+                             "mito_filter_switched_off": False, "median_genes": float(genes.median())}, ()
+            return self._run("qc_metrics", {}, compute_normalized)
         new_settings: dict[str, Any] = {"qc": qc_params, "suggest": suggest_params}
         suggesting = (suggest_params or self.params.suggest) is not None
         switched_off = False
@@ -393,9 +466,20 @@ class AnalysisRun:
 
         `suggest_params`: the suggestion settings the thresholds were suggested with, if they
         changed (recorded with the stage; they don't change the thresholds themselves)."""
+        if self.normalized_input:
+            # Normalized values: nothing is removed (no reliable thresholds); recorded as skipped.
+            def compute_normalized(adata, params):
+                return adata.copy(), {"skipped": "normalized", "n_cells_before": adata.n_obs,
+                                      "n_genes_before": adata.n_vars, "n_cells_kept": adata.n_obs,
+                                      "n_genes_kept": adata.n_vars, "removed_in_order": {}, "cells_failing_each": {}}, ()
+            return self._run("filter", {}, compute_normalized)
+
         def compute(adata, params):
             out, preview = qc.apply_filter(adata, params.filter)
-            return out, preview.counts(), (preview,)
+            summary = preview.counts()
+            if params.filter.left_out_samples:  # recorded with the stage (also in its settings)
+                summary["left_out_samples"] = list(params.filter.left_out_samples)
+            return out, summary, (preview,)
         return self._run("filter", {"filter": filter_params, "suggest": suggest_params}, compute)
 
     def preprocess(
@@ -405,9 +489,27 @@ class AnalysisRun:
         regress_out: RegressOutParams | None = None,
         scale: ScaleParams | None = None,
     ) -> StageResult:
-        """Stage 4: normalize, log1p, HVGs, keep raw + subset, optional regression, scale."""
+        """Stage 4: normalize, log1p, HVGs, keep raw + subset, optional regression, scale.
+
+        Normalized input: Quality Control's two steps are run first if needed (they only count genes
+        per cell and remove nothing); the values aren't normalized again, only log-transformed if they
+        aren't already; regression is refused (it needs Quality Control's totals)."""
+        normalized = self.normalized_input
+        if normalized:
+            if "qc_metrics" not in self._results:
+                self.compute_qc_metrics()
+            if "filter" not in self._results:
+                self.apply_filter()
+            info = self._normalized_info()
+
         def compute(adata, params):
-            a, norm = preprocessing.normalize_and_log(adata, params.normalize)
+            if normalized:
+                if params.regress_out.enabled:
+                    raise PipelineError("Regressing out uses each cell's total counts and % mitochondrial from Quality "
+                                        "Control, which aren't measured for normalized values. Switch it off.")
+                a, norm = preprocessing.use_normalized(adata, info["logged"], info["target_total"])
+            else:
+                a, norm = preprocessing.normalize_and_log(adata, params.normalize)
             # With several samples (and the setting on), the genes are picked within each sample.
             several = load_data.SAMPLE_KEY in a.obs and a.obs[load_data.SAMPLE_KEY].astype(str).nunique() > 1
             batch_key = load_data.SAMPLE_KEY if params.hvg.per_sample and several else None
@@ -418,6 +520,8 @@ class AnalysisRun:
                 "median_counts_before": norm.median_counts_before,
                 "target_sum": norm.target_sum,  # counts per cell after normalization (the value used)
                 "target_is_median": norm.target_is_median,
+                "already_normalized": norm.already_normalized,
+                "log_applied": norm.log_applied,
                 "n_hvg": hvgs.n_hvg,
                 "hvg_per_sample": hvgs.batch_key is not None,  # picked within each sample (several samples only)
                 "raw_shape": list(subset.raw_shape),
@@ -531,37 +635,66 @@ class AnalysisRun:
                                                  "from that tissue are compared.")
             genes = (adata.raw if params.markers.use_raw and adata.raw is not None else adata).var_names
             path = census_markers.table_path(chosen.species, census.tissue, census.release, self.census_dir)
+            # The literature lists are part of the marker check's fixed reference; one that isn't installed on
+            # this computer is left out with a note (never silently).
+            installed = {x["key"] for x in marker_sources.literature_status(self.cellguide_dir, self.cellmarker_dir)
+                         if x["available"]}
+            not_installed = [k for k in chosen.literature if k not in installed]
+            literature = tuple(k for k in chosen.literature if k in installed)
+            try:
+                table = census_markers.load_marker_table(path) if path.is_file() else None
+                ontology = _cell_ontology(str(self.ontology_path)) if (table or literature) else None
+                lit = marker_sources.load_literature(literature, self.cellguide_dir, self.cellmarker_dir,
+                                                     self.ontology_path) if literature else []
+                lit = [marker_sources.min_support(t, p, chosen.cellmarker_min_papers) for t, p in lit]
+            except (census_markers.CensusMarkerError, marker_sources.MarkerSourceError) as error:
+                raise annotation.AnnotationError(str(error)) from error
 
-            if path.is_file():
-                try:
-                    sets, provenance = census_markers.load_marker_table(path)
-                    ontology = _cell_ontology(str(self.ontology_path))
-                except census_markers.CensusMarkerError as error:
-                    raise annotation.AnnotationError(str(error)) from error
-                terms = census_markers.cell_type_terms(provenance)
+            merged = merge_summary = None
+            if literature:  # Census + the chosen literature lists, merged (`marker_sources.merge_markers`)
+                merged, merge_summary = marker_sources.merge_markers(
+                    chosen.species, census.tissue, table, lit, ontology=ontology,
+                    excluded_genes=CensusMarkerParams().excluded_genes if chosen.clean_literature else None,
+                    add_cell_types=not chosen.literature_genes_only)
+                sets = marker_sources.marker_sets(merged) if len(merged) else None
+                terms = dict(zip(merged["cell_type"], merged["ontology_id"]))
+            elif table:
+                sets, terms = table[0], census_markers.cell_type_terms(table[1])
+            else:
+                sets = None
 
+            if sets:
                 def related(a: str, b: str) -> bool:
                     return census_markers.related(ontology, terms.get(a, a), terms.get(b, b))
 
+                def shared(cell_types: list[str]) -> str | None:
+                    term = _shared_type(ontology, [terms.get(c) for c in cell_types])
+                    if term:
+                        terms[ontology[term]["name"]] = term  # so its broad type is found below
+                    return ontology[term]["name"] if term else None
+
                 match = marker_db.match_to_genes(sets, genes, chosen.min_markers)
-                out, s = annotation.predict_cell_types(adata, match.sets, test, related=related)
+                out, s = annotation.predict_cell_types(adata, match.sets, test, related=related, shared_type=shared)
                 marker_broad = broad_types.census_broad_types(terms, ontology)
-                source = {"name": "CELLxGENE Census", "version": provenance["census_version"],
-                          "file": path.name, "sha256": provenance["table_sha256"], "tissues": [census.tissue],
-                          "cell_ontology_version": provenance.get("cell_ontology_version"),
-                          "citation": provenance.get("citation")}
+                source = _reference_record(census.tissue, table[1] if table else None, path.name, merge_summary)
                 record = json.loads(out.uns[annotation.RECORD_KEY])
                 record["reference"] = source
                 out.uns[annotation.RECORD_KEY] = json.dumps(record)
             else:
                 match, source, marker_broad = None, None, {}
                 out, s = annotation.no_reference(
-                    adata, f"There's no CELLxGENE Census reference for {census.tissue} yet, so the marker "
-                           "check didn't run. More Census references are being added.")
+                    adata, f"There's no CELLxGENE Census reference{' or literature marker list' if literature else ''} "
+                           f"for {census.tissue} yet, so the marker check didn't run. More "
+                           f"{'' if literature else 'Census '}references are being added.")
 
             clusters = s.clusters
             columns = ["cluster", "n_cells", "predicted_label", "status", "best_candidate", "overlap",
                        "n_markers", "adj_p"]
+            if not_installed:
+                missing_names = " and ".join(marker_sources.LITERATURE[k] for k in not_installed)
+                verb = "aren't" if len(not_installed) > 1 else "isn't"
+                s = replace(s, notes=(*s.notes, f"{missing_names} {verb} installed here, so the marker check used "
+                                                "the other references only."))
             summary = {
                 "database": source,  # None: no Census reference for this tissue yet
                 "no_reference": source is None,
@@ -577,8 +710,10 @@ class AnalysisRun:
             model_name = params.annotation.celltypist.model
             if model_name:
                 try:
-                    counts = self.result("filter")[out.obs_names]
-                    per_cell, ct = celltypist_models.predict(counts, out.obs[s.groupby], model_name, self.celltypist_dir)
+                    counts = self.result("filter")[out.obs_names]  # raw counts, or the normalized values
+                    per_cell, ct = celltypist_models.predict(
+                        counts, out.obs[s.groupby], model_name, self.celltypist_dir,
+                        normalized=self._normalized_info() if self.normalized_input else None)
                     for column in per_cell.columns:
                         out.obs[column] = pd.Categorical(per_cell[column])
                     summary["celltypist"] = {**ct.model, "n_model_genes": ct.n_model_genes,
@@ -604,7 +739,9 @@ class AnalysisRun:
             summary["marker_label_counts"] = summary["label_counts"]
             summary["label_counts"] = consensus.label_counts(final)
             summary["agreement_counts"] = {a: int((final["agreement"] == a).sum()) for a in consensus.AGREEMENTS}
-            details = {"summary": s, "match": match, "celltypist": ct, "final": final}
+            details = {"summary": s, "match": match, "celltypist": ct, "final": final, "merged": merged,
+                       # cell type -> Cell Ontology ID (incl. shared types named for ties), for Compare the candidates
+                       "terms": dict(terms) if sets else {}}
             return out, summary, details
         return self._run("annotate", {"annotation": annotation_params}, compute)
 
@@ -612,6 +749,12 @@ class AnalysisRun:
     def samples(self) -> list[dict[str, Any]]:
         """The loaded samples (name, condition, cells, file, …); empty for a single dataset."""
         return list(self._results["load"].summary.get("samples", [])) if "load" in self._results else []
+
+    @property
+    def samples_in_analysis(self) -> list[dict[str, Any]]:
+        """The loaded samples minus those left out on Quality Control (`FilterParams.left_out_samples`)."""
+        left_out = set(self.params.filter.left_out_samples) if "filter" in self._results else set()
+        return [s for s in self.samples if s["name"] not in left_out]
 
     def define_samples(self, sample_column: str | None, condition_column: str | None = None) -> StageResult:
         """For a single loaded file: use one of its columns as the samples (and optionally another as
@@ -630,13 +773,24 @@ class AnalysisRun:
     # --- The dataset's metadata (what is known about the sample; not a stage) ---------------
 
     def confirm_metadata(self, species: str, tissue: str | None = None,
-                         about: str | None = None, stage: str | None = None) -> dict[str, Any]:
+                         about: str | None = None, stage: str | None = None,
+                         values: str | None = None, where: str | None = None,
+                         logged: bool | None = None,
+                         genes_in: str | dict[str, str] | None = None) -> dict[str, Any]:
         """Record the species and tissue of the sample (and an optional short description), as
         confirmed by the user. `tissue` is a CELLxGENE Census tissue name (e.g. "blood"); `stage` is
         optional ("adult" or "developing"; it picks the suggested CellTypist model). They set
-        Cell Type Annotation's settings; if it had already run with others, it needs re-running
-        (nothing else depends on them). Recorded in the history. Raises `PipelineError` with a
-        plain-language message."""
+        Cell Type Annotation's settings; if it had already run with others, it needs re-running.
+
+        `values` answers "What's in the file?": "raw" (raw counts) or "normalized", taken from the
+        matrix `where` (default: the suggested one); `logged` says whether normalized values are
+        already log-transformed, needed only when the numbers can't tell (`input_values.check_choice`).
+        None keeps the current answer (or the suggestion). A different answer re-loads the file with
+        it, so every later step needs re-running. Text tables: `genes_in` ("rows" / "columns") says
+        where the genes are; needed when the names don't show it; a different layout re-reads the table.
+        With several samples it is sample name -> "rows" / "columns", needed for each table whose names
+        don't show the layout (analyst, 2026-11-30: asked per file). Recorded in the history. Raises `PipelineError` with
+        a plain-language message."""
         if "load" not in self._results:
             raise PipelineError("Load the data before confirming its species and tissue.")
         if self.metadata.get("confirmed_by") == "dataset":
@@ -654,26 +808,99 @@ class AnalysisRun:
             raise PipelineError(f"Unknown tissue: {metadata['tissue']}.")
         if len(metadata["about"] or "") > MAX_ABOUT_LENGTH:
             raise PipelineError(f"Keep the description under {MAX_ABOUT_LENGTH} characters.")
+        # Text tables: where the genes are. A new layout is read first (without changing anything), so
+        # the values are recognized the right way round before the answer is accepted.
+        table = self._results["load"].summary.get("table")
+        layout = None
+        found = self._file_values
+        if table is not None:
+            layout = self._layout_answer(table, genes_in)
+            if layout != _layout_in_use(table):
+                try:
+                    found = (load_data.load_samples(self.sample_files, None, layout)[1].values if self.sample_files
+                             else load_data.load_dataset(self.data_path, self.file_name, layout)[1].values)
+                except load_data.InputValidationError as problem:
+                    raise PipelineError(str(problem)) from None
+        layout_changed = table is not None and layout != _layout_in_use(table)
+        current = self.values_choice
+        try:
+            if values is not None:
+                choice = input_values.check_choice(found, values, where, logged)
+            elif current is not None:
+                choice = (input_values.check_choice(found, current["values"], current["where"], current["logged"])
+                          if layout_changed else current)
+            else:
+                raise input_values.ValuesError("Choose what's in the file: raw counts or normalized values.")
+        except input_values.ValuesError as problem:
+            raise PipelineError(str(problem)) from None
+        choice = {k: v for k, v in choice.items() if k != "warning"}
+        values_changed = current is None or any(choice.get(k) != current.get(k) for k in ("values", "where", "logged"))
 
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         # Compared with the settings in use: the same choice clears nothing.
         changed = ((metadata["species"], metadata["tissue"], metadata["stage"])
                    != (self.params.annotation.markers.species, self.params.annotation.census.tissue,
                        self.metadata.get("stage")))
-        cleared = ["annotate"] if changed and "annotate" in self._results else []
-        for stage in cleared:
-            del self._results[stage]
-            self._needs_rerun.add(stage)
-        self.metadata = {**metadata, "confirmed_by": "user", "confirmed_at": now}
+        previous = (self.metadata, self.params)
+        self.metadata = {**metadata, "values": choice, **({"genes_in": layout} if layout else {}),
+                         "confirmed_by": "user", "confirmed_at": now}
         self.params = _with_metadata(self.params, self.metadata)
+        if self._loaded_where() != choice["where"] or layout_changed:
+            try:
+                self.load()  # another matrix: load it (clears every later step, as re-running Load does)
+            except Exception:
+                self.metadata, self.params = previous  # nothing changed
+                raise
+            cleared = list(self.history[-1]["cleared_later_stages"])
+        else:
+            later = [s for s in STAGES[1:] if s in self._results]
+            cleared = later if values_changed else (["annotate"] if changed and "annotate" in self._results else [])
+            for stage in cleared:
+                del self._results[stage]
+                self._needs_rerun.add(stage)
+            if values_changed and self.review:
+                self.review_cleared = (f"What's in the file changed, so the label review of {len(self.review)} "
+                                       f"{'cluster was' if len(self.review) == 1 else 'clusters was'} cleared.")
+                self.review = {}
         self.history.append({
             "stage": "metadata",
             "ran_at": now,
             "settings": {},
-            "summary": {k: metadata[k] for k in ("species", "tissue", "stage", "about")},
+            "summary": {**{k: metadata[k] for k in ("species", "tissue", "stage", "about")}, "values": choice,
+                        **({"genes_in": layout} if layout else {})},
             "cleared_later_stages": cleared,
         })
+        if self.normalized_input:  # nothing to decide on Quality Control: record its two steps as skipped now
+            if "qc_metrics" not in self._results:
+                self.compute_qc_metrics()
+            if "filter" not in self._results:
+                self.apply_filter()
         return self.metadata
+
+    def _layout_answer(self, table: dict, given) -> str | dict[str, str]:
+        """The rows/columns answer for the loaded table(s): the given one, else the earlier answer, else what
+        the names show. Several samples: one per table. Raises `PipelineError` when one is still needed."""
+        before = self.metadata.get("genes_in")
+        if "by_sample" not in table:
+            layout = given or before or table["detected"]
+            if layout not in text_tables.GENES_IN:
+                raise PipelineError("Say whether genes are in the rows or the columns of your table.")
+            return layout
+        given = given if isinstance(given, dict) else {}
+        before = before if isinstance(before, dict) else {}
+        layout = {name: given.get(name) or before.get(name) or info["detected"]
+                  for name, info in table["by_sample"].items()}
+        missing = [name for name, answer in layout.items() if answer not in text_tables.GENES_IN]
+        if missing:
+            raise PipelineError(f"Say whether genes are in the rows or the columns of the table for "
+                                f"{', '.join(missing)}.")
+        return layout
+
+    def _loaded_where(self) -> str | None:
+        """The matrix the current Load result was taken from."""
+        if "load" not in self._results:
+            return None
+        return self._results["load"].summary.get("values", {}).get("used")
 
     # --- The analyst's label review (a human decision; not a stage) ------------------------
 
@@ -761,7 +988,7 @@ class AnalysisRun:
         obs[params.group_by] = self.condition_groups(params.group_by)
         counts = self._results["filter"].adata[obs.index]
         summary = conditions.compare_conditions(counts, obs, load_data.SAMPLE_KEY, load_data.CONDITION_KEY,
-                                                params, groups)
+                                                params, groups, raw_counts=not self.normalized_input)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.params = replace(self.params, conditions=params)
         settings = _to_plain(params)
@@ -808,6 +1035,47 @@ def run_analysis(data_path: str | Path, params: AnalysisParams = DEFAULT_PARAMS)
 # --- Small helpers ------------------------------------------------------------------------
 
 
+def _shared_type(ontology: dict[str, dict], term_ids: list[str | None]) -> str | None:
+    """The one closest broader Cell Ontology term shared by `term_ids` (a tie in the marker check), or None
+    when there isn't exactly one, or it is broader than one of the app's broad types ("lymphocyte of B
+    lineage" sits above both B cell and plasma cell, so it doesn't settle the tie)."""
+    if not term_ids or any(t is None or t not in ontology for t in term_ids):
+        return None
+    common = set.intersection(*({t} | census_markers.ancestors(ontology, t) for t in term_ids))
+    lowest = [c for c in common if not any(c in census_markers.ancestors(ontology, d) for d in common if d != c)]
+    if len(lowest) != 1:
+        return None
+    term = lowest[0]
+    broad_terms = {i for ids in broad_types.BROAD_TYPES.values() for i in ids}
+    if any(term in census_markers.ancestors(ontology, b) for b in broad_terms):
+        return None  # broader than a broad type: too vague to be an answer
+    return term
+
+
+def _reference_record(tissue: str, census: dict | None, census_file: str, merge: dict | None) -> dict[str, Any]:
+    """The marker check's reference as recorded and shown: Census alone (as before 2026-12-01), or
+    Census merged with literature lists, or literature lists alone (no Census table for the tissue).
+    `name` and `version` are what the page shows; `sources` lists each source with its fingerprint."""
+    census_part = ({"name": marker_sources.CENSUS, "version": census["census_version"], "file": census_file,
+                    "sha256": census["table_sha256"], "cell_ontology_version": census.get("cell_ontology_version"),
+                    "citation": census.get("citation")} if census else None)
+    if merge is None:
+        return {**census_part, "tissues": [tissue]}
+    literature = [s for s in merge["sources"] if s["name"] != marker_sources.CENSUS]
+    names = ([marker_sources.CENSUS] if census else []) + [s["name"] for s in literature]
+    versions = ([census["census_version"]] if census else []) + [
+        f"snapshot {s['snapshot']}" if "snapshot" in s else ", ".join(f["file"] for f in s.get("files", []))
+        for s in literature]
+    return {"name": " + ".join(names), "version": "; ".join(versions), "tissues": [tissue],
+            "literature_only": census is None,
+            "citation": " ".join(filter(None, [census_part and census_part["citation"]]
+                                        + [s.get("citation") for s in literature])),
+            "sources": ([census_part] if census_part else []) + literature,
+            "merge": {k: merge[k] for k in ("n_cell_types", "from_census", "added_from_literature",
+                                            "via_broader_type", "used_across_species", "contributed",
+                                            "obsolete_left_out", "literature_genes_excluded")}}
+
+
 
 @lru_cache(maxsize=2)
 def _cell_ontology(path: str) -> dict[str, dict]:
@@ -823,8 +1091,18 @@ def _clean_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     tissue = str(metadata.get("tissue") or "").strip().lower() or None
     stage = str(metadata.get("stage") or "").strip().lower() or None
     about = " ".join(str(metadata.get("about") or "").split()) or None
-    return {"species": species, "tissue": tissue,
-            "stage": stage if stage in celltypist_models.STAGES else None, "about": about}
+    out = {"species": species, "tissue": tissue,
+           "stage": stage if stage in celltypist_models.STAGES else None, "about": about}
+    values = metadata.get("values")
+    if isinstance(values, dict) and values.get("values") in input_values.CHOICES:
+        # What's in the file ({values, where, logged}); checked against the file when it is loaded.
+        out["values"] = {k: values.get(k) for k in ("values", "where", "logged") if k in values}
+    genes_in = metadata.get("genes_in")  # text tables: where the genes are (several samples: per sample)
+    if genes_in in text_tables.GENES_IN:
+        out["genes_in"] = genes_in
+    elif isinstance(genes_in, dict) and all(v in text_tables.GENES_IN for v in genes_in.values()):
+        out["genes_in"] = {str(k): v for k, v in genes_in.items()}
+    return out
 
 
 def _with_metadata(params: AnalysisParams, metadata: dict[str, Any]) -> AnalysisParams:
@@ -839,6 +1117,30 @@ def _with_metadata(params: AnalysisParams, metadata: dict[str, Any]) -> Analysis
                          model=celltypist_models.suggest_model(metadata["species"], metadata.get("tissue"),
                                                                metadata.get("stage")))
     return replace(params, annotation=replace(params.annotation, markers=markers, census=census, celltypist=celltypist))
+
+
+def _table_summary(t: text_tables.TableInfo) -> dict[str, Any]:
+    return {"genes_in": t.genes_in, "detected": t.detected, "reason": t.reason, "separator": t.separator,
+            "annotation_columns": list(t.annotation_columns)}
+
+
+def _layout_in_use(table: dict) -> str | dict[str, str]:
+    """The rows/columns layout the loaded table(s) were read with (several samples: per sample)."""
+    if "by_sample" in table:
+        return {name: info["genes_in"] for name, info in table["by_sample"].items()}
+    return table["genes_in"]
+
+
+def _values_summary(found: input_values.FileValues, used: str) -> dict[str, Any]:
+    """The load summary's record of the file's values: every matrix, the suggestion, the one used."""
+    return {
+        "sources": [{"where": x.where, "label": x.label, "kind": x.kind, "n_cells": x.n_cells, "n_genes": x.n_genes,
+                     "target_total": x.target_total, "max_value": x.max_value} for x in found.sources],
+        "suggested": found.suggested,
+        "used": used,
+        "kind": found.source(used).kind,
+        "notes": list(found.notes),
+    }
 
 
 def package_versions() -> dict[str, str]:

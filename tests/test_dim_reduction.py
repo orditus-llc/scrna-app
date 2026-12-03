@@ -234,3 +234,32 @@ def test_elbow_is_reported_and_never_applied(scaled_pbmc3k):
     assert 1 <= summary.elbow_pc <= 30
     assert summary.elbow_pc == find_elbow(adata.uns["pca"]["variance_ratio"])
     assert adata.obsm["X_pca"].shape[1] == 30  # all requested PCs are kept
+
+
+# --- Top genes per PC (2026-12-01) ---------------------------------------------------------------------
+
+def test_top_genes_per_pc_are_the_largest_weights_at_each_end(scaled_pbmc3k):
+    """The genes with the largest positive and negative PCA weights, read straight from varm["PCs"]
+    (the same picking as Scanpy's pl.pca_loadings)."""
+    import numpy as np
+    from scrna_analysis.dim_reduction import run_pca, top_genes_per_pc
+    from scrna_analysis.params import PCAParams
+    adata, _ = run_pca(scaled_pbmc3k, PCAParams(n_comps=30))
+    top = top_genes_per_pc(adata, n_genes=10, n_pcs=20)
+    assert [t["pc"] for t in top] == list(range(1, 21))
+    weights = adata.varm["PCs"]
+    for t in top:
+        w = weights[:, t["pc"] - 1]
+        assert [g["gene"] for g in t["positive"]] == list(adata.var_names[np.argsort(-w, kind="stable")[:10]])
+        assert [g["gene"] for g in t["negative"]] == list(adata.var_names[np.argsort(w, kind="stable")[:10]])
+        assert all(g["weight"] > 0 for g in t["positive"]) and all(g["weight"] < 0 for g in t["negative"])
+    assert len(top_genes_per_pc(adata)) == 30  # every PC by default
+
+
+def test_top_genes_need_pca():
+    import anndata as ad
+    import numpy as np
+    import pytest
+    from scrna_analysis.dim_reduction import top_genes_per_pc
+    with pytest.raises(ValueError, match="run PCA first"):
+        top_genes_per_pc(ad.AnnData(np.ones((3, 4))))

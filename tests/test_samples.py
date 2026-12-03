@@ -94,8 +94,13 @@ def test_each_file_is_checked_like_a_single_file(tmp_path):
     bad_data = tiny(["G1"], ["B"])
     bad_data.X = bad_data.X.toarray() * 0.5 + 0.25  # not whole numbers
     bad = write(tmp_path, "bad.h5ad", bad_data)
-    with pytest.raises(InputValidationError, match="non-integer values"):
+    with pytest.raises(InputValidationError, match="different kinds of values"):
         load_samples([SampleFile(good, "good"), SampleFile(bad, "bad")])
+    nan_data = tiny(["G1"], ["C"])
+    nan_data.X = nan_data.X.toarray() * np.nan
+    nan = write(tmp_path, "nan.h5ad", nan_data)
+    with pytest.raises(InputValidationError, match="NaN"):
+        load_samples([SampleFile(good, "good"), SampleFile(nan, "nan")])
 
 
 # --- One file with a sample column ---------------------------------------------------------------

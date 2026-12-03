@@ -286,7 +286,7 @@ def test_page_data_and_settings_from_the_page(piece_run, raw_data_path):
     single.load()
     assert payloads.conditions_payload(single) == {"visible": False, "enabled": False, "reason": None,
                                                    "status": "not_run", "options": None, "settings": None,
-                                                   "results": None}
+                                                   "results": None, "genes_text": None}
 
 
 def test_groups_are_listed_in_natural_order():

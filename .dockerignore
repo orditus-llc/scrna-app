@@ -1,0 +1,10 @@
+.git
+archive/
+validation/
+docs/
+tests/
+data/
+benchmarks.zip
+**/node_modules
+**/__pycache__
+.pytest_cache

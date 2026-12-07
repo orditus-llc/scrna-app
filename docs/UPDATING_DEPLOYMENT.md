@@ -28,7 +28,7 @@ git status                 # should say "working tree clean"
 
 git branch --show-current  # should be main
 
-docker ps --filter name=scrna-app   # the IMAGE column shows which commit is live now
+sudo docker ps --filter name=scrna-app   # the IMAGE column shows which commit is live now
 
 df -h /                    # free disk space: each image is several GB
 ```
@@ -53,7 +53,7 @@ TAG=$(git rev-parse --short HEAD)  # set variable 'TAG' to be most current commi
 
 echo $TAG                          # confirm it matches the beginning of the commit ID
 
-docker build -t scrna-app:$TAG .
+sudo docker build -t scrna-app:$TAG .
 ```
 
 The first build takes a while. Later builds reuse cached layers, so they're faster unless the Python packages or `scripts/` changed.
@@ -64,9 +64,9 @@ If the build fails, **stop here**: the old container is still running and nothin
 ## 5. Replace the running container
 
 ```bash
-docker rm -f scrna-app
+sudo docker rm -f scrna-app
 
-docker run -d --name scrna-app --restart unless-stopped \
+sudo docker run -d --name scrna-app --restart unless-stopped \
   -p 8002:8000 --memory 12g --cpus 4 scrna-app:$TAG
 ```
 
@@ -77,9 +77,9 @@ Don't change the `--memory` and `--cpus` limits. They stop heavy runs from slowi
 ## 6. Check that it worked
 
 ```bash
-docker ps --filter name=scrna-app   # STATUS "Up ...", IMAGE scrna-app:<new tag>
+sudo docker ps --filter name=scrna-app   # STATUS "Up ...", IMAGE scrna-app:<new tag>
 
-docker logs --tail 50 scrna-app     # should end with Uvicorn running on http://0.0.0.0:8000
+sudo docker logs --tail 50 scrna-app     # should end with Uvicorn running on http://0.0.0.0:8000
 ```
 
 Then open **https://orditus.ai/scrna/** in a browser, load a demo dataset, and run a step or two. That is the address users use, so it is the one that has to work.
@@ -87,7 +87,7 @@ Then open **https://orditus.ai/scrna/** in a browser, load a demo dataset, and r
 To watch the logs live (Ctrl+C to stop watching; the app keeps running):
 
 ```bash
-docker logs -f scrna-app
+sudo docker logs -f scrna-app
 ```
 
 ## 7. Rollback: if the new version is broken
@@ -95,29 +95,29 @@ docker logs -f scrna-app
 List the images on the server, newest first:
 
 ```bash
-docker images scrna-app
+sudo docker images scrna-app
 ```
 
 Pick the tag that was running before (the one `docker ps` showed in step 2) and start it:
 
 ```bash
-docker rm -f scrna-app
+sudo docker rm -f scrna-app
 
-docker run -d --name scrna-app --restart unless-stopped \
+sudo docker run -d --name scrna-app --restart unless-stopped \
   -p 8002:8000 --memory 12g --cpus 4 scrna-app:<OLD_TAG>
 ```
 
-Then tell the team what broke (and include `docker logs scrna-app` output from the broken version if you captured it).
+Then tell the team what broke (and include `sudo docker logs scrna-app` output from the broken version if you captured it).
 
 ## 8. Clean up old images
 
 Keep the **3 most recent** images (the live one plus two to roll back to) and delete the rest:
 
 ```bash
-docker images scrna-app            # list old images
-docker rmi scrna-app:<OLD_TAG>     # remove image. repeat for each old tag
-docker image prune -f              # removes untagged leftovers
-docker builder prune -f            # clears old build cache
+sudo docker images scrna-app            # list old images
+sudo docker rmi scrna-app:<OLD_TAG>     # remove image. repeat for each old tag
+sudo docker image prune -f              # removes untagged leftovers
+sudo docker builder prune -f            # clears old build cache
 df -h /                            # check the space came back
 ```
 
@@ -127,7 +127,7 @@ Docker refuses to delete the image the running container uses, so you can't remo
 
 ```bash
 git checkout <OLD_TAG>
-docker build -t scrna-app:<OLD_TAG> .
+sudo docker build -t scrna-app:<OLD_TAG> .
 git checkout main
 ```
 
@@ -139,14 +139,13 @@ The rebuilt image may differ slightly from the original. A few Python packages i
 
 | Symptom | Likely cause / fix |
 | --- | --- |
-| `permission denied` on docker commands | Your user isn't in the `docker` group. Prefix the commands with `sudo`, or ask to be added to the group |
-| `port is already allocated` | The old container is still running. Run `docker rm -f scrna-app` again |
+| `port is already allocated` | The old container is still running. Run `sudo docker rm -f scrna-app` again |
 | `git pull` asks for a password | The repo is public, so pulling needs no login. Check the remote with `git remote -v`: it should be `https://github.com/orditus-llc/scrna-app` |
 | https://orditus.ai/scrna/ is down but the container is "Up" | Open `http://<SERVER_IP>:8002`. If that works, the app is fine and the problem is in the forwarding from orditus.ai. Ask whoever manages that domain |
 | `no space left on device` | Do the cleanup in step 8 |
-| Container keeps restarting | Run `docker logs scrna-app` to see the Python error, then roll back (step 7) |
-| Build fails during `download_*.py` | A download site was down. Wait a few minutes, then run `docker build` again |
-| App slow or crashing on big uploads | Run `docker stats scrna-app` to check memory use. Large uploads can hit the 12 GB cap |
+| Container keeps restarting | Run `sudo docker logs scrna-app` to see the Python error, then roll back (step 7) |
+| Build fails during `download_*.py` | A download site was down. Wait a few minutes, then run `sudo docker build` again |
+| App slow or crashing on big uploads | Run `sudo docker stats scrna-app` to check memory use. Large uploads can hit the 12 GB cap |
 
 ## Quick version
 
@@ -157,11 +156,11 @@ cd ~/scrna-app && git checkout main && git pull origin main
 
 TAG=$(git rev-parse --short HEAD)
 
-docker build -t scrna-app:$TAG . && docker rm -f scrna-app && \
-docker run -d --name scrna-app --restart unless-stopped \
+sudo docker build -t scrna-app:$TAG . && sudo docker rm -f scrna-app && \
+sudo docker run -d --name scrna-app --restart unless-stopped \
   -p 8002:8000 --memory 12g --cpus 4 scrna-app:$TAG               # these 3 lines are one command
 
-docker logs --tail 20 scrna-app
+sudo docker logs --tail 20 scrna-app
 
-docker images scrna-app                                           # delete all but the newest 3
+sudo docker images scrna-app                                           # delete all but the newest 3
 ```

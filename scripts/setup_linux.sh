@@ -53,9 +53,8 @@ conda activate scrna-ui
 conda deactivate
 
 # --- 8. Download the datasets, marker databases, ontology and CellTypist models into data/ ---
-for s in download_pbmc3k download_kang_data download_test_data \
-         download_marker_db download_cell_ontology download_celltypist_models; do
-  conda run -n scrna python "scripts/$s.py"
+for s in scripts/download_*.py; do  # every download script, so a new/removed one needs no edit here
+  conda run -n scrna python "$s"
 done
 # ponytail: scripts/build_census_markers.py is skipped (slow, large Census query); run it by hand if needed.
 

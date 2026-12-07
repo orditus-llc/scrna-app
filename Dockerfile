@@ -38,13 +38,15 @@ RUN pip install --no-cache-dir celltypist==1.7.1 harmonypy==2.1.0 shinyreact==0.
 
 # Demo datasets, marker databases, ontology, CellTypist models -> data/ (cached layer).
 # ponytail: test-data downloads skipped, only the tests use them.
+# Some download scripts import scrna_analysis, so copy it first.
+# ponytail: any scrna_analysis change re-runs the downloads; copy only the imported modules if builds get slow.
+COPY --chown=$MAMBA_USER:$MAMBA_USER scrna_analysis/ scrna_analysis/
 COPY --chown=$MAMBA_USER:$MAMBA_USER scripts/ scripts/
 # Runs every scripts/download_*.py except test-data ones, so a new/removed script needs no edit here.
 RUN for s in scripts/download_*.py; do \
       case "$s" in *test*) continue ;; esac; \
       python "$s" || exit 1; done
 
-COPY --chown=$MAMBA_USER:$MAMBA_USER scrna_analysis/ scrna_analysis/
 COPY --chown=$MAMBA_USER:$MAMBA_USER app/ app/
 COPY --from=ui --chown=$MAMBA_USER:$MAMBA_USER /ui/www/ app/www/
 

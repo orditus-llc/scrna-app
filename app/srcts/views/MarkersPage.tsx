@@ -35,7 +35,7 @@ function MarkersContent({ workflow, data, step, onNavigate }: PageProps & { data
   const reference = data.settings.reference;
   const [method, setMethod] = useState(data.settings.current.method);
   const [shown, setShown] = useState("10"); // display only: genes listed per cluster
-  const run = useRunButton<{ method: string }>("run_markers", "marker_genes", data, workflow.notice);
+  const run = useRunButton<{ method: string }>("run_markers", "marker_genes", data, workflow);
   const r = data.results;
   const [selected, setSelected] = useState<string | null>(null);
   const cluster = r ? (selected ?? r.groups[0]?.cluster ?? null) : null;

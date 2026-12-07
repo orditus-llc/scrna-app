@@ -25,8 +25,16 @@ h1 { font-size: 26px; margin: 0 0 4px; } h2 { font-size: 18px; border-bottom: 2p
      padding-bottom: 4px; margin-top: 30px; } .meta { color: #56656b; font-size: 13px; }
 table { border-collapse: collapse; width: 100%; margin: 8px 0 14px; font-size: 13px; }
 th, td { border: 1px solid #d3dcdf; padding: 5px 7px; text-align: left; vertical-align: top; }
-th { background: #eef2f3; } td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.methods { background: #f4f6f7; border-left: 3px solid #0d9488; padding: 10px 14px; }
+th { background: #eef2f3; } td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.methods { background: #f4f6f7; border-left: 3px solid #0d9488; padding: 10px 14px; margin: 4px 0 12px; }
+h3 { font-size: 14px; margin: 16px 0 4px; }
+.settings { display: grid; grid-template-columns: 1fr 1fr; column-gap: 28px; font-size: 12.5px; margin-bottom: 6px; }
+.settings .s { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px solid #e5ebed;
+  padding: 3px 0; }
+.settings .k { color: #56656b; } .settings .v { text-align: right; } .changed { font-weight: 700; }
+.dflt { color: #8a979c; font-weight: 400; font-size: 11.5px; margin-left: 5px; }
+table.compact { font-size: 12px; } table.compact td, table.compact th { padding: 2px 6px; }
+@media (max-width: 640px) { .settings { grid-template-columns: 1fr; } }
 .note { color: #56656b; font-size: 12.5px; } code { font-family: Menlo, monospace; font-size: 12px; }
 @media print { body { margin: 0; } h2 { break-after: avoid; } tr { break-inside: avoid; } }
 """
@@ -45,12 +53,41 @@ def _n(value: float | int) -> str:
     return f"{value:,}" if isinstance(value, int) else f"{value:,.4g}"
 
 
+# Methods topics, in order (one short paragraph each in the report; analyst, 2026-12-03: one long paragraph
+# was hard to read).
+METHODS_SECTIONS = ("Data", "Quality control", "Normalization and gene selection",
+                    "Dimensionality reduction and clustering", "Marker genes", "Cell type annotation",
+                    "Comparing conditions", "Reproducibility")
+
+
 def methods_text(run: AnalysisRun) -> str:
-    """A Methods paragraph written from the settings and results actually recorded (plain text)."""
+    """The Methods text written from the settings and results actually recorded (plain text): one
+    paragraph or more per topic, separated by blank lines (`methods_sections`)."""
+    return "\n\n".join(paragraph for _, paragraphs in methods_sections(run) for paragraph in paragraphs)
+
+
+def methods_sections(run: AnalysisRun) -> list[tuple[str, list[str]]]:
+    """The Methods, as (topic, paragraphs) for each topic that has something to say, in `METHODS_SECTIONS` order."""
     status, p, versions = run.status(), run.params, run.record()["versions"]
     summary = {e["stage"]: e["summary"] for e in run.history if e["stage"] != "review"}  # latest of each
-    parts = [f"Single-cell RNA-seq data were analyzed with Scanpy {versions.get('scanpy')} "
-             f"(AnnData {versions.get('anndata')}, Python {versions.get('python')})."]
+    by_topic: dict[str, list[list[str]]] = {}  # topic -> paragraphs -> sentences
+    topic = ["Data"]
+
+    class _Parts:  # `parts.append(text)` files the sentence under the current topic's last paragraph
+        @staticmethod
+        def append(text: str) -> None:
+            paragraphs = by_topic.setdefault(topic[0], [[]])
+            paragraphs[-1].append(text)
+
+        @staticmethod
+        def paragraph() -> None:  # the next sentences start a new paragraph (within the same topic)
+            paragraphs = by_topic.setdefault(topic[0], [[]])
+            if paragraphs[-1]:
+                paragraphs.append([])
+
+    parts = _Parts()
+    parts.append(f"Single-cell RNA-seq data were analyzed with Scanpy {versions.get('scanpy')} "
+                 f"(AnnData {versions.get('anndata')}, Python {versions.get('python')}).")
     samples = run.samples
     if samples:
         conditions = sorted({s["condition"] for s in samples if s.get("condition")})
@@ -77,6 +114,7 @@ def methods_text(run: AnalysisRun) -> str:
                          "(exp(x) − 1; every value checked to be a whole number).")
         elif choice["where"] != "X":
             parts.append(f"Raw counts were taken from {label}.")
+    topic[0] = "Quality control"
     if status["filter"] == "done" and p.filter.left_out_samples:
         left = p.filter.left_out_samples
         parts.append(f"Sample{'s' if len(left) > 1 else ''} {_join_or(list(left)).replace(' or ', ' and ')} "
@@ -84,12 +122,12 @@ def methods_text(run: AnalysisRun) -> str:
     if status["filter"] == "done" and not summary["filter"].get("skipped"):
         f, s = p.filter, summary["filter"]
         if f.sample_limits:
-            parts.append(f"Quality control limits were set for each sample from its own cells (median ± median "
-                         f"absolute deviations: {p.suggest.n_mads_genes:g} for genes per cell on a log scale, "
-                         f"{p.suggest.n_mads_mito:g} above the median for mitochondrial share; Heumos et al. 2023)"
-                         if p.suggest is not None else "Quality control limits were set for each sample")
-            parts[-1] += (f"; genes detected in fewer than {f.min_cells} cells were removed, leaving "
-                          f"{s['n_cells_kept']:,} cells and {s['n_genes_kept']:,} genes.")
+            parts.append((f"Quality control limits were set for each sample from its own cells (median ± median "
+                          f"absolute deviations: {p.suggest.n_mads_genes:g} for genes per cell on a log scale, "
+                          f"{p.suggest.n_mads_mito:g} above the median for mitochondrial share; Heumos et al. 2023)"
+                          if p.suggest is not None else "Quality control limits were set for each sample")
+                         + f"; genes detected in fewer than {f.min_cells} cells were removed, leaving "
+                           f"{s['n_cells_kept']:,} cells and {s['n_genes_kept']:,} genes.")
             f = None
         limits = [f"fewer than {f.min_genes:,} genes"] if f else []
         if f and f.max_n_genes_by_counts is not None:
@@ -104,6 +142,7 @@ def methods_text(run: AnalysisRun) -> str:
             parts.append(f"Cells with {_join_or(limits)} were removed{how}, and genes detected in fewer than "
                          f"{f.min_cells} cells were removed, leaving {s['n_cells_kept']:,} cells and "
                          f"{s['n_genes_kept']:,} genes.")
+    topic[0] = "Normalization and gene selection"
     if status["preprocess"] == "done":
         s = summary["preprocess"]
         target = (f"the median total count ({_amount(s['target_sum'])})" if s.get("target_is_median")
@@ -122,6 +161,7 @@ def methods_text(run: AnalysisRun) -> str:
         else:
             parts.append(f"Counts were normalized to {target} per cell and log-transformed (log1p); {hvg} were "
                          f"selected{within}.{regress} Data were scaled to unit variance and clipped at {p.scale.max_value:g}.")
+    topic[0] = "Dimensionality reduction and clustering"
     if status["reduce_dimensions"] == "done":
         parts.append(f"Principal component analysis ({p.pca.n_comps} components, solver '{p.pca.svd_solver}') was "
                      f"followed by a neighbor graph ({p.neighbors.n_neighbors} neighbors, {p.neighbors.n_pcs} PCs) "
@@ -140,11 +180,13 @@ def methods_text(run: AnalysisRun) -> str:
     if status["cluster"] == "done":
         parts.append(f"Cells were clustered with the Leiden algorithm (leidenalg {versions.get('leidenalg')}, "
                      f"resolution {p.leiden.resolution:g}), giving {summary['cluster']['n_clusters']} clusters.")
+    topic[0] = "Marker genes"
     if status["markers"] == "done":
         test = payloads.TEST_NAMES.get(p.markers.method, p.markers.method)
         parts.append(f"Marker genes were ranked for each cluster against all other cells ({test} test, "
                      f"Benjamini–Hochberg correction); because clusters were defined from the same cells, "
                      f"p-values were used only for ranking.")
+    topic[0] = "Cell type annotation"
     if status["annotate"] == "done":
         m, t = p.annotation.markers, p.annotation.test
         census = summary["annotate"].get("database")
@@ -153,14 +195,16 @@ def methods_text(run: AnalysisRun) -> str:
             c = CensusMarkerParams()
             sources = census.get("sources", [census])  # merged with literature lists, or Census alone
             from_census = next((x for x in sources if x["name"] == "CELLxGENE Census"), None)
-            pieces = []
+            where = f"{m.species} {census['tissues'][0]}"
+            parts.append(f"The marker check compared each cluster's top {t.top_n_genes} marker genes with the marker genes "
+                         f"of each cell type in a reference for {where}.")
             if from_census:
-                pieces.append(
-                    f"marker tables built from CZ CELLxGENE Discover Census (release {from_census['version']}; "
-                    f"healthy, primary {m.species} {census['tissues'][0]} cells; cell types with at least "
-                    f"{c.min_cells} cells from {c.min_studies} or more studies, up to {c.cells_per_type} cells each; "
-                    f"each type's top {c.top_n_genes} genes by Wilcoxon test against the cell types it is not "
-                    f"related to in the Cell Ontology, {from_census.get('cell_ontology_version') or 'version not recorded'})")
+                parts.append(
+                    f"Its main source is marker tables built from CZ CELLxGENE Discover Census (release "
+                    f"{from_census['version']}) from healthy, primary {where} cells: cell types with at least "
+                    f"{c.min_cells} cells from {c.min_studies} or more studies, up to {c.cells_per_type} cells each, and "
+                    f"each type's top {c.top_n_genes} genes by Wilcoxon test against the cell types it is not related "
+                    f"to in the Cell Ontology ({from_census.get('cell_ontology_version') or 'version not recorded'}).")
             literature = [x for x in sources if x["name"] != "CELLxGENE Census"]
             if literature:
                 listed = " and ".join(
@@ -168,27 +212,28 @@ def methods_text(run: AnalysisRun) -> str:
                     + (f"; genes reported by at least {x['min_papers']} papers" if x.get("min_papers") else "") + ")"
                     for x in literature)
                 adds_types = not (from_census and m.literature_genes_only)
-                pieces.append(
-                    f"published marker lists from {listed}, matched to Cell Ontology terms; markers listed for "
-                    f"{census['tissues'][0]} or for all tissues were added to each cell type (a cell type without a "
-                    "list of its own took that of its closest broader type)"
+                parts.append(
+                    f"Published marker lists from {listed} were matched to Cell Ontology terms and added: markers "
+                    f"listed for {census['tissues'][0]} or for all tissues joined each cell type's genes (a cell type "
+                    "without a list of its own took that of its closest broader type)"
                     + (f", and cell types listed for {census['tissues'][0]} were added" if adds_types else "")
-                    + ("; ribosomal and mitochondrial genes were left out of these lists" if m.clean_literature else "")
-                    + "; gene names were compared ignoring case")
-            source = "; combined with ".join(pieces)
-            parts.append(f"Cell types were predicted with an over-representation test (one-sided Fisher's exact test of "
-                         f"each cluster's top {t.top_n_genes} marker genes against each cell type's markers from "
-                         f"{source}; Benjamini–Hochberg adjusted). A cell type was assigned when it had at least "
-                         f"{t.min_overlap} matching markers, an adjusted p-value below {t.max_adj_p:g}, and an adjusted "
-                         f"p-value at least {t.ambiguity_fold:g} times smaller than any other significant candidate "
-                         "not related to it in the Cell Ontology; otherwise the cluster was left unresolved"
-                         + (", except that when the only problem was a tie, the closest broader Cell Ontology type "
-                            "shared by the tied cell types was assigned if it was no broader than the app's broad cell "
-                            "types." if t.shared_type_on_tie else "."))
+                    + "." + (" Ribosomal and mitochondrial genes were left out of these lists." if m.clean_literature else "")
+                    + " Gene names were compared ignoring case.")
+            parts.paragraph()
+            parts.append("Each comparison was an over-representation test (one-sided Fisher's exact test), "
+                         "Benjamini–Hochberg adjusted across cell types.")
+            parts.append(f"A cell type was assigned when it had at least {t.min_overlap} matching markers, an adjusted "
+                         f"p-value below {t.max_adj_p:g}, and an adjusted p-value at least {t.ambiguity_fold:g} times "
+                         "smaller than any other significant candidate not related to it in the Cell Ontology; otherwise "
+                         "the cluster was left unresolved.")
+            if t.shared_type_on_tie:
+                parts.append("When the only problem was a tie, the closest broader Cell Ontology type shared by the tied "
+                             "cell types was assigned, if it was no broader than the app's broad cell types.")
         else:
             parts.append(f"No CELLxGENE Census marker reference was available for {m.species} {tissue}, so no "
                          "marker-based cell type prediction was made.")
         ct = summary["annotate"].get("celltypist")
+        parts.paragraph()
         if ct and not ct.get("error"):
             parts.append(f"As an independent second opinion, CellTypist ({versions.get('celltypist', 'version not recorded')}; "
                          f"Domínguez Conde et al. 2022) with the ready-made model {ct['model'].removesuffix('.pkl')} "
@@ -200,20 +245,25 @@ def methods_text(run: AnalysisRun) -> str:
                          + f", as the model expects; {ct['n_genes_matched']:,} of the model's {ct['n_model_genes']:,} genes "
                          f"present), and each cluster took the majority vote.")
         final = summary["annotate"].get("final")
+        parts.paragraph()
         if final:
             cs = run.params.annotation.consensus
             named = sum(1 for c in final if c["final_label"] != "Unknown")
             parts.append("Both answers were mapped to broad cell types (Census labels through the Cell Ontology, "
                          "CellTypist labels through the app's label table) and combined per cluster: a cluster was named "
                          "when both were confident and agreed, or when only one was confident (marked as supported by one "
-                         "check only); it was labeled Unknown when they disagreed or neither was confident. CellTypist "
-                         f"counted as confident when at least {cs.min_celltypist_share:.0%} of the cluster's cells voted "
-                         f"for its label and at least {cs.min_celltypist_gene_match:.0%} of the model's genes were present. "
+                         "check only); it was labeled Unknown when they disagreed or neither was confident.")
+            parts.append(f"CellTypist counted as confident when at least {cs.min_celltypist_share:.0%} of the cluster's "
+                         f"cells voted for its label and at least {cs.min_celltypist_gene_match:.0%} of the model's genes "
+                         f"were present. When the marker check was confident but CellTypist, though not confident, leaned "
+                         f"to a different broad type with at least {cs.min_celltypist_lean:.0%} of the cluster's cells, the "
+                         f"cluster kept the marker check's label with low confidence and was flagged for review. "
                          f"{named} of {len(final)} clusters were named.")
         if run.review:
             n = len(run.review)
             parts.append(f"Predicted labels were reviewed by the analyst ({n} "
                          f"{'cluster' if n == 1 else 'clusters'} confirmed or renamed).")
+    topic[0] = "Comparing conditions"
     if run.comparison and run.comparison_status() == "done":
         c = run.comparison
         cs, d = c["settings"], c["summary"].design
@@ -237,8 +287,44 @@ def methods_text(run: AnalysisRun) -> str:
             f"{payloads.condition_tools.design_formula(d).replace('~', '~ ').replace('covariate', d.adjust_for or '')}; "
             f"genes with fewer than {cs['min_gene_counts']} counts left out); significant = adjusted p-value below "
             f"{cs['max_adj_p']:g}."))
+    topic[0] = "Reproducibility"
     parts.append(f"Random seeds were fixed (PCA, neighbors, Leiden and UMAP: {p.pca.random_state}).")
-    return " ".join(parts)
+    return [(name, [" ".join(sentences) for sentences in by_topic[name] if sentences])
+            for name in METHODS_SECTIONS if any(by_topic.get(name, []))]
+
+
+def _value(value: Any, default: Any, changed: bool) -> str:
+    """A setting's value; a changed one in bold with its default in small grey."""
+    if not changed:
+        return _e(value)
+    return f"<span class='changed'>{_e(value)}</span><span class='dflt'>default: {_e(default)}</span>"
+
+
+def settings_section(run: AnalysisRun) -> list[str]:
+    """Every setting that can change results, step by step, two per line (`payloads.settings_full`); per-sample
+    QC limits in a small table. Changed values are bold with the default beside them."""
+    groups = payloads.settings_full(run)
+    if not groups:
+        return []
+    n_changed = sum(i["changed"] for g in groups for i in g["items"]) + sum(
+        v != dv for g in groups for r in g.get("per_sample", []) for v, dv in zip(r["values"], r["defaults"]))
+    out = ["<h2>Settings</h2><p class='note'>Every setting that can change the results. "
+           + (f"{n_changed} changed from the default (bold, default beside it); the rest are at their defaults."
+              if n_changed else "All are at their defaults.")
+           + " Quality Control's defaults are the limits suggested from the data.</p>"]
+    for g in groups:
+        out.append(f"<h3>{_e(g['step'])}</h3><div class='settings'>")
+        out += [f"<div class='s'><span class='k'>{_e(i['label'])}</span>"
+                f"<span class='v'>{_value(i['value'], i['default'], i['changed'])}</span></div>" for i in g["items"]]
+        out.append("</div>")
+        if g.get("per_sample"):
+            out.append("<table class='compact'><tr><th>Sample</th>"
+                       + "".join(f"<th class='num'>{_e(c)}</th>" for c in g["per_sample_columns"]) + "</tr>")
+            for r in g["per_sample"]:
+                out.append(f"<tr><td>{_e(r['sample'])}</td>" + "".join(
+                    f"<td class='num'>{_value(v, dv, v != dv)}</td>" for v, dv in zip(r["values"], r["defaults"])) + "</tr>")
+            out.append("</table>")
+    return out
 
 
 def samples_section(run: AnalysisRun) -> list[str]:
@@ -314,7 +400,8 @@ def run_report_html(run: AnalysisRun, dataset_label: str | None) -> str:
 
     out.append("<h2>Methods</h2><p class='note'>Written from the settings used; edit as needed for a paper "
                "or thesis.</p>")
-    out.append(f"<p class='methods'>{_e(methods_text(run))}</p>")
+    for name, paragraphs in methods_sections(run):
+        out.append(f"<h3>{_e(name)}</h3>" + "".join(f"<p class='methods'>{_e(text)}</p>" for text in paragraphs))
 
     out.append("<h2>Steps</h2><table><tr><th>Step</th><th>Status</th><th>Result</th></tr>")
     for key, title, stages in payloads.STEPS:
@@ -324,10 +411,7 @@ def run_report_html(run: AnalysisRun, dataset_label: str | None) -> str:
         out.append(f"<tr><td>{_e(title)}</td><td>{_e(state)}</td><td>{_e(result)}</td></tr>")
     out.append("</table>")
 
-    out.append("<h2>Settings</h2><table><tr><th>Setting</th><th>Value</th></tr>")
-    out += [f"<tr><td>{_e(item['label'])}</td><td>{_e(item['value'])}</td></tr>"
-            for item in payloads.settings_record(run)]
-    out.append("</table>")
+    out += settings_section(run)
 
     if status["annotate"] == "done":
         summary = run.stage_result("annotate").details["summary"]

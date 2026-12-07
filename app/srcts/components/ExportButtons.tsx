@@ -1,6 +1,6 @@
 // "Download results": the analyzed data as one .h5ad file and the run report (HTML), made by
 // the server from the current analysis. Shown in Explore Results and in the Run record panel.
-import { ChevronDown, Download, FileText } from "lucide-react";
+import { ChevronDown, Download, FileArchive, FileText } from "lucide-react";
 import { useState } from "react";
 
 import { serverDownloadUrl } from "../lib/serverDownload";
@@ -30,10 +30,11 @@ export function ExportButtons({ info }: { info: ExportInfo }) {
       <div className="flex flex-wrap gap-2">
         {link("download_h5ad", info.h5ad_name, "Download analyzed data (.h5ad)", <Download aria-hidden="true" size={14} />, true)}
         {link("download_report", info.report_name, "Download run report", <FileText aria-hidden="true" size={14} />, false)}
+        {link("download_all", info.zip_name, "Download all (.zip)", <FileArchive aria-hidden="true" size={14} />, false)}
       </div>
       <span className="text-[13px] leading-snug text-muted">
         {info.available
-          ? `Includes: ${info.includes.join(", ")}${info.reviewed ? ", your reviewed labels" : ""}. The .h5ad opens in Scanpy, CELLxGENE and Galaxy; the report holds the settings, a Methods paragraph and the run log.`
+          ? `Includes: ${info.includes.join(", ")}${info.reviewed ? ", your reviewed labels" : ""}. The .h5ad opens in Scanpy, CELLxGENE and Galaxy; the report holds the settings, a Methods paragraph and the run log. "Download all" adds every table as CSV (charts download one by one).`
           : info.reason}
       </span>
       {info.available && info.contents.length > 0 && (

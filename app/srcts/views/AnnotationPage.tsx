@@ -5,6 +5,7 @@
 // their matching markers), and a dot plot of the matching markers. Predictions only:
 // analyst-reviewed labels are never part of the app.
 import { useShinyInput } from "@posit-dev/shinyreact";
+import { pValueText } from "../lib/pvalue";
 import type { Data, Layout } from "plotly.js-dist-min";
 import { useMemo, useState, type ReactNode } from "react";
 
@@ -75,7 +76,7 @@ function AnnotationContent({ workflow, data, step, onNavigate }: PageProps & { d
   const reference = data.settings.reference;
   const [boxes, setBoxes] = useState<AnnotationBoxes>(() => toBoxes(data.settings.current));
   const set = (change: Partial<AnnotationBoxes>) => setBoxes({ ...boxes, ...change });
-  const run = useRunButton<AnnotationBoxes>("run_annotation", "cell_type_annotation", data, workflow.notice);
+  const run = useRunButton<AnnotationBoxes>("run_annotation", "cell_type_annotation", data, workflow);
   const changedSinceRun = data.results !== null && !sameAs(boxes, toBoxes(data.settings.current));
   const r = data.results;
   const meta = data.metadata;
@@ -750,9 +751,7 @@ function PValue({ p }: { p: number | null }) {
 }
 
 /** The same, as plain text (for chart hover boxes). */
-function pText(p: number): string {
-  return p >= 0.001 ? p.toFixed(3) : p.toExponential(1).replace("e", " × 10^");
-}
+const pText = pValueText;
 
 /** CellTypist's answer per cluster, or null when it didn't run. */
 function celltypistByCluster(results: Results): Record<string, CellTypistCluster> | null {

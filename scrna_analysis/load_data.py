@@ -39,7 +39,7 @@ import scanpy as sc
 from scipy import sparse
 
 from scrna_analysis import archives, input_values, other_formats, r_objects, text_tables
-from scrna_analysis.params import CONDITION_COLUMN_HINTS, MAX_SAMPLES, SAMPLE_COLUMN_HINTS
+from scrna_analysis.params import CONDITION_COLUMN_HINTS, MAX_SAMPLES, SAMPLE_COLUMN_HINTS, TISSUE_COLUMN_HINTS
 
 # File-name ending -> format. Shown to users as the accepted formats. Text tables may also end in .gz.
 FORMATS = {".h5ad": "AnnData (.h5ad)", ".h5": "10x Genomics (.h5)",
@@ -494,6 +494,19 @@ def _common_values(found: list[tuple[str, input_values.FileValues]]) -> input_va
     suggested = first.suggested if first.suggested in usable else next(iter(usable), None)
     return input_values.FileValues(sources=tuple(common), suggested=suggested,
                                    notes=first.notes if suggested == first.suggested else ())
+
+
+def tissues_found(obs: pd.DataFrame) -> dict | None:
+    """When a tissue column (`TISSUE_COLUMN_HINTS`, names compared ignoring case) holds more than one tissue:
+    {column, tissues: [{tissue, n_cells}] largest first}. None otherwise (no such column, or one tissue)."""
+    for hint in TISSUE_COLUMN_HINTS:
+        column = next((c for c in obs.columns if str(c).lower() == hint), None)
+        if column is None:
+            continue
+        counts = obs[column].dropna().astype(str).value_counts()
+        if len(counts) > 1:
+            return {"column": str(column), "tissues": [{"tissue": t, "n_cells": int(n)} for t, n in counts.items()]}
+    return None
 
 
 def sample_column_choices(adata: ad.AnnData) -> list[dict]:

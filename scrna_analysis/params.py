@@ -194,6 +194,9 @@ MAX_SAMPLES = 20
 # case). Only used to suggest a column; the user chooses.
 SAMPLE_COLUMN_HINTS = ("sample", "sample_id", "orig.ident", "batch", "donor", "replicate", "patient",
                        "library", "channel", "individual")
+# Cell columns that name the tissue (CELLxGENE files: tissue, tissue_general); used only to warn when one project
+# holds cells from several tissues (analyst, 2026-12-04). The app's own list.
+TISSUE_COLUMN_HINTS = ("tissue", "tissue_general", "tissue_type", "organ", "organ_type")
 CONDITION_COLUMN_HINTS = ("condition", "treatment", "group", "label", "stim", "status", "disease")
 
 
@@ -342,6 +345,10 @@ class ConsensusParams:
 
     min_celltypist_share: float = 0.5  # at least half of the cluster's cells vote for the label
     min_celltypist_gene_match: float = 0.5  # at least half of the model's genes are in the data
+    # A confident marker check is flagged when CellTypist, though not confident, leans to another broad type with
+    # at least this share of the cluster's cells (analyst, 2026-12-04; Kang: a B-cell cluster at 47% had been
+    # labeled "activated CD8 T cell" without a warning). The app's own rule.
+    min_celltypist_lean: float = 0.3
 
 
 @dataclass(frozen=True)

@@ -54,6 +54,7 @@ export function QualityControl({
   preview,
   step,
   notice,
+  handled,
   mitoCheck,
   qcSuggestion,
   onNavigate,
@@ -62,6 +63,7 @@ export function QualityControl({
   preview: PreviewPayload | null | undefined;
   step: Step | undefined;
   notice: Notice | null;
+  handled: Record<string, number> | undefined; // finished clicks (workflow `handled`)
   mitoCheck: MitoCheck | null;
   qcSuggestion: QcSuggestion | null; // thresholds for the MADs in "More settings"
   onNavigate: (page: Page) => void;
@@ -82,12 +84,12 @@ export function QualityControl({
 
   const [boxes, setBoxes] = useState<FilterBoxes | null>(null);
   // What is running ("run" = Run QC, "apply" = Apply Filtering) until the server has finished with it.
-  const wait = useServerWait(notice);
+  const wait = useServerWait(handled);
   const [busyWhat, setBusyWhat] = useState<"run" | "apply" | null>(null);
   const busy = wait.waiting ? busyWhat : null;
-  const setBusy = (what: "run" | "apply") => {
+  const setBusy = (what: "run" | "apply", n: number) => {
     setBusyWhat(what);
-    wait.start();
+    wait.start(what === "run" ? "run_qc" : "apply_filter", n);
   };
   // Inspecting a group of cells (looking only: it never changes the filter settings).
   const [inspect, setInspect] = useState<InspectBoxes>({ metric: "n_genes", from: "", to: "" });
@@ -149,7 +151,7 @@ export function QualityControl({
   const suggestion: QcSuggestion = madsEdited.current && qcSuggestion?.suggested ? qcSuggestion : qc.filter;
   const suggested = suggestion.suggested ?? qc.filter.current;
   const runQc = () => {
-    setBusy("run");
+    setBusy("run", clickCount(runClick) + 1);
     setRunClick({ n: clickCount(runClick) + 1, settings: { mito_prefix: mitoPrefix ?? qc.settings.mito_prefix } });
   };
   const mitoSetting = mitoPrefix !== null && (
@@ -294,7 +296,7 @@ export function QualityControl({
             willClear={!appliedAsShown && busy !== "apply" ? qc.will_clear : []}
             onRun={() => {
               if (!boxes) return;
-              setBusy("apply");
+              setBusy("apply", clickCount(applyClick) + 1);
               setApplyClick({ n: clickCount(applyClick) + 1, settings: { ...boxes, suggest: mads ?? undefined } });
             }}
             onContinue={() => goTo(onNavigate, "preprocessing")}

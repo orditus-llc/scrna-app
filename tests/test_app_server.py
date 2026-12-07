@@ -705,3 +705,26 @@ def test_several_samples_demo_runs_every_step(kang_path, fresh_reactive_lock):
             assert len(output(ts, "qc")["filter"]["current"]["sample_limits"]) == 16  # limits per sample
             assert "clusters named" in data["steps"][6]["summary"]  # Cell Type Annotation ran
     asyncio.run(check())
+
+
+def test_shinys_own_busy_bar_is_switched_off():
+    """The pulse bar Shiny draws at the top whenever the server is busy is off (analyst, 2026-12-03); the page's
+    own cover shows while a step runs (components/BusyOverlay.tsx)."""
+    import app as app_module
+    page = str(app_module.app_ui)
+    assert "delete document.documentElement.dataset.shinyBusyPulse" in page
+    assert "delete document.documentElement.dataset.shinyBusySpinners" in page
+
+
+def test_finished_clicks_are_reported_to_the_page():
+    """Each run button's click is reported once the server has dealt with it (workflow `handled`), whether the
+    step ran or was refused, so the page's "Running…" cover stays until then (2026-12-03: Shiny's busy/idle
+    signals arrived too late during a long Compare Conditions, and the cover gave up after 5 s)."""
+    with test_server(APP, timeout_secs=240) as ts:
+        ts.set_inputs(load_demo=1)
+        ts.set_inputs(run_qc={"n": 1, "settings": {"mito_prefix": "MT-"}})
+        assert workflow(ts)["handled"].get("run_qc") == 1
+        ts.set_inputs(run_cluster={"n": 1, "settings": {"resolution": "abc"}})  # refused: Preprocessing not run / bad value
+        assert workflow(ts)["handled"].get("run_cluster") == 1
+        ts.set_inputs(apply_filter={"n": 1, "settings": REFERENCE_BOXES})
+        assert workflow(ts)["handled"].get("apply_filter") == 1

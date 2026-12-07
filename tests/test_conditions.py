@@ -294,3 +294,36 @@ def test_groups_are_listed_in_natural_order():
     obs = pd.DataFrame({"sample": np.repeat(s.index, 3), "group": ["10", "2", "b"] * len(s)})
     d = cond.make_design(s, "ctrl", "treated")
     assert list(cond.cell_counts(obs, "sample", "group", d).columns) == ["2", "10", "b"]
+
+
+# --- Speed-ups (2026-12-03): the same numbers, faster ------------------------------------------------------
+
+def test_all_groups_summed_at_once_equal_one_group_at_a_time(kang_filtered):
+    """`pseudobulk_all` (one sparse product) gives exactly the tables of `pseudobulk` (one group at a time)."""
+    a = kang_filtered
+    groups = sorted(a.obs["cell_type"].astype(str).unique())
+    names = sorted(a.obs["sample"].astype(str).unique())
+    together = cond.pseudobulk_all(a, a.obs["cell_type"], a.obs["sample"], groups, names)
+    for g in groups:
+        table, n_cells = cond.pseudobulk(a, a.obs["cell_type"], a.obs["sample"], g, names)
+        pd.testing.assert_frame_equal(together[g][0], table)
+        pd.testing.assert_series_equal(together[g][1], n_cells, check_names=False)
+
+
+def test_groups_in_parallel_give_identical_results(kang_filtered):
+    """Running the groups' DESeq2 tests in 4 processes gives exactly what one at a time gives."""
+    a = kang_filtered
+    params = ConditionParams(group_by="cell_type", reference="ctrl", test="stim", paired_by="replicate")
+    groups = sorted(a.obs["cell_type"].astype(str).unique())[:5]
+    one = cond.compare_conditions(a, a.obs, "sample", "condition", params, groups_to_test=groups, workers=1)
+    four = cond.compare_conditions(a, a.obs, "sample", "condition", params, groups_to_test=groups, workers=4)
+    assert list(one.expression) == list(four.expression) and set(one.expression) == set(groups)
+    for g in groups:
+        x, y = one.expression[g], four.expression[g]
+        assert (x.status, x.samples_used, x.samples_left_out, x.n_genes_tested) == \
+               (y.status, y.samples_used, y.samples_left_out, y.n_genes_tested)
+        if x.results is not None:
+            pd.testing.assert_frame_equal(x.results, y.results)
+    # and the one-group function used by the page's per-group path gives the same as the batch
+    single = cond.expression_test(a, a.obs["cell_type"], a.obs["sample"], groups[0], one.design, params)
+    pd.testing.assert_frame_equal(single.results, one.expression[groups[0]].results)

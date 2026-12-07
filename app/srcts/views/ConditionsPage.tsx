@@ -3,6 +3,7 @@
 // samples are paired, which groups' genes to test); on the right the design, then two tabs: each
 // group's share of the cells, and each group's genes (pseudobulk, volcano plot + table).
 import { useShinyInput } from "@posit-dev/shinyreact";
+import { pValueText } from "../lib/pvalue";
 import type { Data, Layout } from "plotly.js-dist-min";
 import { useMemo, useState } from "react";
 
@@ -83,7 +84,7 @@ function ConditionsContent({
   const settings = data.settings!;
   const [boxes, setBoxes] = useState<ConditionBoxes>(() => toBoxes(settings.current, settings.groups));
   const set = (change: Partial<ConditionBoxes>) => setBoxes({ ...boxes, ...change });
-  const run = useRunButton<ConditionBoxes>("run_conditions", "compare_conditions", data, workflow.notice);
+  const run = useRunButton<ConditionBoxes>("run_conditions", "compare_conditions", data, workflow);
   const r = data.results;
   // The group list is compared as text (sameAs compares single values only).
   const comparable = (b: ConditionBoxes) => ({ ...b, groups: b.groups === "all" ? "all" : b.groups.join("\n") });
@@ -329,11 +330,7 @@ function ConditionResults({ results, genesText }: { results: Results; genesText:
   );
 }
 
-function pText(p: number | null): string {
-  if (p === null) return "–";
-  if (p === 0) return "< 1 × 10⁻³⁰⁰";
-  return p >= 0.001 ? p.toFixed(3) : p.toExponential(1).replace("e", " × 10^");
-}
+const pText = pValueText;
 
 function pct(x: number): string {
   return `${(100 * x).toFixed(1)}%`;

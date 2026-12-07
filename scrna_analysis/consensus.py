@@ -14,9 +14,14 @@ Both answers are compared at the level of broad cell types (`broad_types.py`):
 |--------------|------------|-----------------------------|---------------------|
 | confident    | confident, same broad type      | the marker check's label | agree        |
 | confident    | confident, other broad type     | Unknown                  | disagree     |
+| confident    | leans to another broad type     | the marker check's label | leans_elsewhere   |
 | confident    | no usable answer                | the marker check's label | marker_check_only |
 | no answer    | confident                       | CellTypist's label       | celltypist_only   |
 | no answer    | no usable answer                | Unknown                  | neither      |
+
+"Leans elsewhere": CellTypist isn't confident (too few cells vote for its label) but its label, voted for by at
+least `min_celltypist_lean` of the cells, is a different broad type. The marker check's label stays the
+suggestion, with low confidence, so the cluster is reviewed among the disagreements.
 
 Strict on purpose: related but different broad types (e.g. B cell vs plasma cell) count as a
 disagreement, and the analyst decides. "Unknown" is a valid answer; a label is never forced.
@@ -40,12 +45,14 @@ DISAGREE = "disagree"
 MARKER_CHECK_ONLY = "marker_check_only"
 CELLTYPIST_ONLY = "celltypist_only"
 NEITHER = "neither"
-AGREEMENTS = (AGREE, MARKER_CHECK_ONLY, CELLTYPIST_ONLY, DISAGREE, NEITHER)
+LEANS_ELSEWHERE = "leans_elsewhere"  # marker check confident; CellTypist (not confident) leans to another broad type
+AGREEMENTS = (AGREE, MARKER_CHECK_ONLY, CELLTYPIST_ONLY, DISAGREE, LEANS_ELSEWHERE, NEITHER)
 
 # How sure the suggestion is, from how the two checks compare (supervisor, 2026-11-13; the app's own
 # rule). It only orders the review: the user confirms or renames every cluster.
 HIGH, MEDIUM, LOW = "high", "medium", "low"
-CONFIDENCE = {AGREE: HIGH, MARKER_CHECK_ONLY: MEDIUM, CELLTYPIST_ONLY: MEDIUM, DISAGREE: LOW, NEITHER: LOW}
+CONFIDENCE = {AGREE: HIGH, MARKER_CHECK_ONLY: MEDIUM, CELLTYPIST_ONLY: MEDIUM, DISAGREE: LOW, LEANS_ELSEWHERE: LOW,
+              NEITHER: LOW}
 
 # Why CellTypist gave no usable answer for a cluster.
 CT_NOT_RUN = "not_run"  # no model chosen for this species and tissue
@@ -111,7 +118,11 @@ def combine(marker_clusters: pd.DataFrame, marker_broad: Mapping[str, str],
             agreement = AGREE if same else DISAGREE
             final, final_broad = (marker_label, marker_broad_type) if same else (UNKNOWN, None)
         elif marker_ok:
-            agreement, final, final_broad = MARKER_CHECK_ONLY, marker_label, marker_broad_type
+            leans = (issue == CT_LOW_SHARE and ct_share >= params.min_celltypist_lean
+                     and ct_broad_type not in (None, NO_BROAD_TYPE)
+                     and _key(marker_label, marker_broad_type) != _key(ct_label, ct_broad_type))
+            agreement = LEANS_ELSEWHERE if leans else MARKER_CHECK_ONLY
+            final, final_broad = marker_label, marker_broad_type
         elif ct_ok:
             agreement, final, final_broad = CELLTYPIST_ONLY, ct_label, ct_broad_type
         else:
@@ -134,7 +145,7 @@ def label_counts(final: pd.DataFrame) -> dict[str, int]:
 
 
 def _check(params: ConsensusParams) -> None:
-    for name in ("min_celltypist_share", "min_celltypist_gene_match"):
+    for name in ("min_celltypist_share", "min_celltypist_gene_match", "min_celltypist_lean"):
         value = getattr(params, name)
         if not 0 <= value <= 1:
             raise ValueError(f"{name} must be between 0 and 1 (got {value}).")

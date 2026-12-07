@@ -1,7 +1,7 @@
 // Pieces shared by the step pages: the run button with "& Continue", section titles,
 // empty/loading states and small helpers.
 import { STEP_NAMES, useBusyOverlay } from "../components/BusyOverlay";
-import { useShinyBusy, useShinyInput } from "@posit-dev/shinyreact";
+import { useShinyInput } from "@posit-dev/shinyreact";
 import { ArrowRight, FastForward, RotateCcw } from "lucide-react";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
@@ -9,7 +9,7 @@ import { Note } from "../components/fields";
 import { RunRemainingContext } from "../components/RunRemaining";
 import { Button } from "../components/ui/button";
 import type { Page, StepKey } from "../navigation";
-import { clickCount, type Click, type Notice, type Step, type WorkflowPayload } from "../types";
+import { clickCount, type Click, type Step, type WorkflowPayload } from "../types";
 
 export interface PageProps {
   workflow: WorkflowPayload;
@@ -27,32 +27,22 @@ export function prerequisiteKey(workflow: WorkflowPayload, step: Step): Page {
   return (workflow.steps.find((s) => s.title === step.prerequisite)?.key ?? "data_overview") as Page;
 }
 
-/** True from a click until the server has dealt with it: the server became busy and then idle again,
- * or a message arrived. A payload update alone isn't the end (one can arrive before the step has
- * run). If the server never starts (e.g. the click was lost), it gives up after a few seconds, so the
- * grey busy cover can't get stuck. */
-export function useServerWait(notice: Notice | null) {
-  const [waiting, setWaiting] = useState(false);
-  const shinyBusy = useShinyBusy();
-  const sawBusy = useRef(false);
+/** True from a click until the server reports that click as finished (it ran, or was refused with a
+ * message). A payload update alone isn't the end (one can arrive before the step has run). If the
+ * connection is lost, the "Lost connection" bar takes over. */
+export function useServerWait(handled: Record<string, number> | undefined) {
+  // Waiting for one click of one button: the server reports each finished click (workflow `handled`), whether
+  // the step ran or was refused with a message. (Shiny's busy/idle signals can't be trusted for this: while a
+  // long step blocks the server, "busy" may reach the page only at the end.)
+  const [waitingFor, setWaitingFor] = useState<{ input: string; n: number } | null>(null);
+  const done = waitingFor !== null && (handled?.[waitingFor.input] ?? 0) >= waitingFor.n;
   useEffect(() => {
-    if (!waiting) return;
-    if (shinyBusy) sawBusy.current = true;
-    else if (sawBusy.current) setWaiting(false);
-  }, [shinyBusy, waiting]);
-  useEffect(() => {
-    if (!waiting) return;
-    const timer = window.setTimeout(() => {
-      if (!sawBusy.current) setWaiting(false);
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [waiting]);
-  useEffect(() => setWaiting(false), [notice?.id]);
+    if (done) setWaitingFor(null);
+  }, [done]);
   return {
-    waiting,
-    start() {
-      sawBusy.current = false;
-      setWaiting(true);
+    waiting: waitingFor !== null && !done,
+    start(input: string, n: number) {
+      setWaitingFor({ input, n });
     },
   };
 }
@@ -64,14 +54,15 @@ export function useRunButton<B>(
   inputId: string,
   step: string,
   answer: { status: string },
-  notice: Notice | null,
+  workflow: Pick<WorkflowPayload, "notice" | "handled">,
 ) {
+  const notice = workflow.notice;
   const [click, setClick] = useShinyInput<Click<B>>(inputId, 0);
-  const wait = useServerWait(notice);
+  const wait = useServerWait(workflow.handled);
   const busy = wait.waiting;
   const noticeAtClick = useRef<number | null>(null);
   const clickedOnce = useRef(false);
-  // The end of the run is the server going busy and then idle again (useServerWait): this page's
+  // The end of the run is the server reporting this click as finished (useServerWait): this page's
   // payload can be re-sent before the step has run, so its arrival isn't the end.
   void answer;
 
@@ -86,8 +77,9 @@ export function useRunButton<B>(
     click(boxes: B) {
       noticeAtClick.current = notice?.id ?? null;
       clickedOnce.current = true;
-      wait.start();
-      setClick({ n: clickCount(click) + 1, settings: boxes });
+      const n = clickCount(click) + 1;
+      wait.start(inputId, n);
+      setClick({ n, settings: boxes });
     },
   };
 }

@@ -37,7 +37,7 @@ function ClusteringContent({ workflow, data, step, onNavigate }: PageProps & { d
   const reference = data.settings.reference;
   const [boxes, setBoxes] = useState<ClusterBoxes>(() => clusterBoxes(data.settings.current));
   const set = (change: Partial<ClusterBoxes>) => setBoxes({ ...boxes, ...change });
-  const run = useRunButton<ClusterBoxes>("run_cluster", "clustering", data, workflow.notice);
+  const run = useRunButton<ClusterBoxes>("run_cluster", "clustering", data, workflow);
   const changedSinceRun = data.results !== null && !sameAs(boxes, clusterBoxes(data.settings.current));
   const r = data.results;
 

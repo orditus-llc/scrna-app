@@ -105,6 +105,7 @@ export function App() {
             qcSuggestion={qcSuggestion ?? null}
             step={data.steps.find((s) => s.key === "quality_control")}
             notice={data.notice}
+            handled={data.handled}
             onNavigate={navigate}
           />
         );

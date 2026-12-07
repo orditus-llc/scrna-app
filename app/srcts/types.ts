@@ -47,6 +47,7 @@ export interface MetadataInfo {
   mito_prefix: string | null;
   mismatch: string | null; // warning: species and gene names disagree
   max_about_length: number;
+  tissues_found: { column: string; tissues: { tissue: string; n_cells: number }[] } | null; // several tissues in the data
   stage: "adult" | "developing" | null; // optional developmental stage (picks the CellTypist model)
   stage_options: { value: string; label: string }[];
   // species -> Census tissues (most cells first); empty when Census's tissue list isn't saved
@@ -300,6 +301,8 @@ export interface WorkflowPayload {
   run_remaining: RunRemainingJob | null; // the latest "Run the remaining steps" job
   export: ExportInfo; // whether the analysis can be downloaded yet (app/payloads.py, export_payload)
   conditions: ConditionsAvailability; // Compare Conditions (several samples only)
+  // Button input id -> its last click count the server has finished with (app.py mark_handled).
+  handled: Record<string, number>;
 }
 
 /** A "Run the remaining steps" job (app/payloads.py, run_remaining_payload). */
@@ -614,7 +617,7 @@ export interface CellTypistCluster {
 }
 
 /** Step B: how the two answers compare for a cluster (scrna_analysis/consensus.py). */
-export type Agreement = "agree" | "marker_check_only" | "celltypist_only" | "disagree" | "neither";
+export type Agreement = "agree" | "marker_check_only" | "celltypist_only" | "disagree" | "leans_elsewhere" | "neither";
 
 /** The final label of one cluster (app/payloads.py final_rows). */
 export interface FinalCluster {
@@ -826,6 +829,7 @@ export interface ExportInfo {
   reviewed: boolean; // the analyst's reviewed labels are included
   h5ad_name: string;
   report_name: string;
+  zip_name: string; // "Download all": the .h5ad, the report and every table as CSV
   contents: { part: string; name: string; what: string }[]; // "What's in the file", part by part
 }
 

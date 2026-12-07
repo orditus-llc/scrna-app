@@ -343,3 +343,19 @@ def test_methods_paragraph_describes_the_samples(kang_path):
     assert "Quality control limits were set for each sample from its own cells" in text
     assert f"leaving {run.stage_result('filter').summary['n_cells_kept']:,} cells" in text
     assert "Cells with fewer than" not in text  # the pooled limits weren't used
+
+
+def test_several_tissues_in_the_data_are_noticed(raw_data_path):
+    """Confirm your data warns only when the cells' own information names more than one tissue (2026-12-04)."""
+    import sys
+    from tests.conftest import PROJECT_ROOT
+    sys.path.insert(0, str(PROJECT_ROOT / "app"))
+    import payloads
+    obs = pd.DataFrame({"Tissue": ["blood"] * 3 + ["lung"] * 2 + [None]})
+    assert load_data.tissues_found(obs) == {"column": "Tissue", "tissues": [{"tissue": "blood", "n_cells": 3},
+                                                                            {"tissue": "lung", "n_cells": 2}]}
+    assert load_data.tissues_found(pd.DataFrame({"tissue": ["blood"] * 4})) is None  # one tissue: nothing to say
+    assert load_data.tissues_found(pd.DataFrame({"sample": ["a", "b"]})) is None  # no tissue column
+    run = AnalysisRun(raw_data_path, DEFAULT_PARAMS)
+    run.load()
+    assert payloads.metadata_payload(run)["tissues_found"] is None

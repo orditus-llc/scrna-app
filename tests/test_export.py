@@ -175,3 +175,50 @@ def test_sample_and_condition_colors(raw_data_path, tmp_path):
     assert out.uns["sample_colors"] == list(colors.group_colors(["B", "A", "C"]).values())
     assert out.uns["condition_colors"] == list(colors.group_colors(["ctrl", "stim"]).values())
     assert "PCs" not in out.varm  # no PCA yet, so no gene weights
+
+
+def test_methods_are_split_into_short_topic_paragraphs(reviewed_run):
+    """The Methods come as topic paragraphs (analyst, 2026-12-03: one long paragraph was hard to read)."""
+    sections = report.methods_sections(reviewed_run)
+    names = [name for name, _ in sections]
+    assert names == [n for n in report.METHODS_SECTIONS if n in names]  # in the fixed order
+    assert {"Data", "Quality control", "Cell type annotation", "Reproducibility"} <= set(names)
+    paragraphs = [text for _, texts in sections for text in texts]
+    assert max(len(text) for text in paragraphs) < 1500
+    assert report.methods_text(reviewed_run) == "\n\n".join(paragraphs)
+    page = report.run_report_html(reviewed_run, "My dataset")
+    assert all(f"<h3>{name}</h3>" in page for name in names)
+
+
+def test_full_settings_in_the_report(raw_data_path, tmp_path):
+    """The report lists every setting that can change results, step by step; only real changes are marked, and
+    Quality Control's defaults are the limits suggested from the data (2026-12-03)."""
+    from scrna_analysis.params import DEFAULT_PARAMS
+    run = AnalysisRun(raw_data_path, DEFAULT_PARAMS, metadata={"species": "human", "tissue": "blood",
+                                                               "values": {"values": "raw", "where": "X"}})
+    for stage in ("load", "compute_qc_metrics", "apply_filter", "preprocess", "reduce_dimensions"):
+        getattr(run, stage)()
+    run.cluster(replace(run.params.leiden, resolution=0.8))
+    groups = payloads.settings_full(run)
+    assert [g["step"] for g in groups] == ["Quality Control", "Preprocessing", "Dimensionality Reduction", "Clustering"]
+    changed = [(g["step"], i["label"]) for g in groups for i in g["items"] if i["changed"]]
+    assert changed == [("Clustering", "Leiden resolution")]  # the suggested QC limits count as the defaults
+    page = report.run_report_html(run, "x")
+    assert "<span class='changed'>0.8</span><span class='dflt'>default: 1.0</span>" in page
+    assert "1 changed from the default" in page
+
+    # several samples with per-sample limits: one line per sample
+    from scrna_analysis.load_data import SampleFile, load_dataset
+    adata, _ = load_dataset(raw_data_path)
+    files = []
+    for i, name in enumerate(["A", "B"]):
+        path = tmp_path / f"{name}.h5ad"
+        adata[i * 400:(i + 1) * 400].copy().write_h5ad(path)
+        files.append(SampleFile(str(path), name, condition="ctrl" if i == 0 else "stim"))
+    multi = AnalysisRun(None, DEFAULT_PARAMS, sample_files=files)
+    for stage in ("load", "compute_qc_metrics", "apply_filter"):
+        getattr(multi, stage)()
+    qc = payloads.settings_full(multi)[0]
+    assert [r["sample"] for r in qc["per_sample"]] == ["A", "B"]
+    assert all(r["values"] == r["defaults"] for r in qc["per_sample"])  # the suggested limits were applied
+    assert "Min genes per cell" not in {i["label"] for i in qc["items"]}  # they are in the per-sample table

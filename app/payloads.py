@@ -148,6 +148,7 @@ def export_payload(run: AnalysisRun) -> dict[str, Any]:
         "reviewed": bool(run.review),
         "h5ad_name": export_file_name(run.file_name, "analyzed", "h5ad"),
         "report_name": export_file_name(run.file_name, "run report", "html"),
+        "zip_name": export_file_name(run.file_name, "all", "zip"),
         # "What's in the file": each part of the .h5ad in words (empty until it can be downloaded).
         "contents": export_tools.contents(run) if available else [],
     }
@@ -378,6 +379,139 @@ def settings_record(run: AnalysisRun) -> list[dict[str, str]]:
         {"label": "Leiden resolution", "value": _decimal(p.leiden.resolution)},
         {"label": "Random seed", "value": _seeds(p)},
     ]
+
+
+def settings_full(run: AnalysisRun) -> list[dict[str, Any]]:
+    """Every setting a user can change, for the steps that have run, grouped by step (the run report;
+    analyst, 2026-12-03). Each item: label, value, default and changed. Defaults: Quality Control's limits
+    are the ones suggested from the data; CellTypist's is the suggested model; Compare Conditions' are the
+    page's starting choices; everything else is `DEFAULT_PARAMS`. With per-sample QC limits, the Quality
+    Control group also has `per_sample` rows (sample, its three limits, the suggested ones)."""
+    p, d, status = run.params, DEFAULT_PARAMS, run.status()
+    groups: list[dict[str, Any]] = []
+
+    def item(label: str, value: Any, default: Any) -> dict[str, Any]:
+        return {"label": label, "value": value, "default": default, "changed": value != default}
+
+    def limit(value, fmt: str) -> str:
+        return "no limit" if value is None else fmt.format(value)
+
+    if status["filter"] == "done":
+        f = p.filter
+        if run.normalized_input:
+            groups.append({"step": "Quality Control", "items": [item("Quality Control", "skipped (normalized values)",
+                                                                     "skipped (normalized values)")]})
+        else:
+            qc = run.stage_result("qc_metrics").summary
+            sug = (qc.get("suggested_filter") or {}).get("filter") or {}
+            sp = p.suggest or d.suggest
+            items = [item("Mitochondrial genes start with", p.qc.mito_prefix, p.qc.mito_prefix)]
+            per_sample = bool(f.sample_limits)
+            if run.samples:
+                items.append(item("Cell limits", "per sample" if per_sample else "same for all samples",
+                                  "per sample" if d.suggest.per_sample else "same for all samples"))
+            if not per_sample:
+                items += [item("Min genes per cell", f"{f.min_genes:,}", f"{sug.get('min_genes', d.filter.min_genes):,}"),
+                          item("Max genes per cell", limit(f.max_n_genes_by_counts, "< {:,}"),
+                               limit(sug.get("max_n_genes_by_counts"), "< {:,}")),
+                          item("Max % mitochondrial", limit(f.max_pct_counts_mt, "< {:g}%"),
+                               limit(sug.get("max_pct_counts_mt"), "< {:g}%"))]
+            items += [item("Min cells per gene", f"{f.min_cells:,}", f"{sug.get('min_cells', d.filter.min_cells):,}"),
+                      item("MADs for genes per cell", f"{sp.n_mads_genes:g}", f"{d.suggest.n_mads_genes:g}"),
+                      item("MADs for % mitochondrial", f"{sp.n_mads_mito:g}", f"{d.suggest.n_mads_mito:g}")]
+            if run.samples:
+                items.append(item("Samples left out", ", ".join(f.left_out_samples) or "none", "none"))
+            group = {"step": "Quality Control", "items": items}
+            if per_sample:
+                suggested = {x["sample"]: x for x in sug.get("sample_limits", [])}
+                group["per_sample"] = [{
+                    "sample": x.sample,
+                    "values": [f"{x.min_genes:,}", limit(x.max_n_genes_by_counts, "< {:,}"), limit(x.max_pct_counts_mt, "< {:g}%")],
+                    "defaults": [f"{suggested[x.sample]['min_genes']:,}" if x.sample in suggested else "",
+                                 limit(suggested.get(x.sample, {}).get("max_n_genes_by_counts"), "< {:,}"),
+                                 limit(suggested.get(x.sample, {}).get("max_pct_counts_mt"), "< {:g}%")]}
+                    for x in f.sample_limits]
+                group["per_sample_columns"] = ["Min genes per cell", "Max genes per cell", "Max % mitochondrial"]
+            groups.append(group)
+
+    if status["preprocess"] == "done":
+        def target(value):
+            return "median of the cells" if value is None else f"{value:,g} per cell"
+        h, dh = p.hvg, d.hvg
+        method = f"top {h.n_top_genes:,} genes" if h.n_top_genes else "cut-offs"
+        items = []
+        if run.normalized_input:
+            items.append(item("Normalization", "skipped (normalized values)", "skipped (normalized values)"))
+        else:
+            items.append(item("Normalize to", target(p.normalize.target_sum), target(d.normalize.target_sum)))
+        items.append(item("Highly variable genes by", method, "cut-offs"))
+        if not h.n_top_genes:
+            items += [item("Min mean", f"{h.min_mean:g}", f"{dh.min_mean:g}"),
+                      item("Max mean", f"{h.max_mean:g}", f"{dh.max_mean:g}"),
+                      item("Min dispersion", f"{h.min_disp:g}", f"{dh.min_disp:g}")]
+        if len(run.samples_in_analysis) > 1:
+            items.append(item("Pick them", "within each sample" if h.per_sample else "across all cells",
+                              "within each sample" if dh.per_sample else "across all cells"))
+        if not run.normalized_input:
+            items.append(item("Regress out counts and % mitochondrial", "on" if p.regress_out.enabled else "off",
+                              "on" if d.regress_out.enabled else "off"))
+        items.append(item("Clip scaled values at", f"{p.scale.max_value:g}", f"{d.scale.max_value:g}"))
+        groups.append({"step": "Preprocessing", "items": items})
+
+    if status["reduce_dimensions"] == "done":
+        items = [item("Principal components computed", str(p.pca.n_comps), str(d.pca.n_comps)),
+                 item("Principal components used", str(p.neighbors.n_pcs), str(d.neighbors.n_pcs)),
+                 item("Neighbors per cell", str(p.neighbors.n_neighbors), str(d.neighbors.n_neighbors))]
+        if run.samples:
+            harmony = p.integration.method == "harmony"
+            items += [item("Batch correction", "Harmony" if harmony else "off",
+                           "Harmony" if d.integration.method == "harmony" else "off")]
+            if harmony:
+                items.append(item("Batch column", p.integration.batch_key, d.integration.batch_key))
+        items.append(item("Random seed", _seeds(p), _seeds(d)))
+        groups.append({"step": "Dimensionality Reduction", "items": items})
+
+    if status["cluster"] == "done":
+        groups.append({"step": "Clustering", "items": [
+            item("Leiden resolution", _decimal(p.leiden.resolution), _decimal(d.leiden.resolution))]})
+
+    if status["markers"] == "done":
+        groups.append({"step": "Marker Genes", "items": [
+            item("Statistical test", TEST_NAMES.get(p.markers.method, p.markers.method),
+                 TEST_NAMES[d.markers.method])]})
+
+    if status["annotate"] == "done":
+        a, da = p.annotation, d.annotation
+        suggested_model = celltypist_tools.suggest_model(a.markers.species, a.census.tissue, run.metadata.get("stage"))
+        model = (a.celltypist.model or "none").removesuffix(".pkl").replace("_", " ")
+        groups.append({"step": "Cell Type Annotation", "items": [
+            item("CellTypist model", model, (suggested_model or "none").removesuffix(".pkl").replace("_", " ")),
+            item("Top marker genes compared", str(a.test.top_n_genes), str(da.test.top_n_genes)),
+            item("Max adjusted p-value", f"{a.test.max_adj_p:g}", f"{da.test.max_adj_p:g}"),
+            item("Min matching markers", str(a.test.min_overlap), str(da.test.min_overlap)),
+            item("Lead over the runner-up", f"{a.test.ambiguity_fold:g}×", f"{da.test.ambiguity_fold:g}×"),
+            item("Name the shared type when related cell types tie", "on" if a.test.shared_type_on_tie else "off",
+                 "on" if da.test.shared_type_on_tie else "off")]})
+
+    if run.comparison is not None and run.comparison_status() == "done":
+        c = run.comparison["settings"]
+        names = list(dict.fromkeys(x["condition"] for x in run.samples_in_analysis if x.get("condition")))
+        ref, test = suggest_conditions(names)
+        obs = run.result("load").obs
+        pairing = (condition_tools.pairing_choices(obs, load_tools.SAMPLE_KEY, load_tools.CONDITION_KEY)
+                   if load_tools.CONDITION_KEY in obs else [])
+        group_label = dict(CONDITION_GROUPINGS)
+        tested = run.comparison.get("groups_to_test")
+        groups.append({"step": "Compare Conditions", "items": [
+            item("Compare", c["test"], test), item("Against (baseline)", c["reference"], ref),
+            item("Group cells by", group_label.get(c["group_by"], c["group_by"]), group_label["leiden"]),
+            item("Pair samples by", c.get("paired_by") or "none", pairing[0] if pairing else "none"),
+            item("Adjust for", c.get("adjust_for") or "none", "none"),
+            item("Groups tested for gene changes", "all" if tested is None else f"{len(tested)} chosen", "all"),
+            item("Min cells per sample", str(c["min_cells"]), str(d.conditions.min_cells)),
+            item("Min gene counts", str(c["min_gene_counts"]), str(d.conditions.min_gene_counts)),
+            item("Max adjusted p-value", f"{c['max_adj_p']:g}", f"{d.conditions.max_adj_p:g}")]})
+    return groups
 
 
 def _seeds(p: AnalysisParams) -> str:
@@ -1456,6 +1590,8 @@ def metadata_payload(run: AnalysisRun) -> dict[str, Any]:
         "mito_prefix": top,
         "mismatch": _species_mismatch(m.get("species"), clues),
         "max_about_length": MAX_ABOUT_LENGTH,
+        # Several tissues named in the cells' information (e.g. a "tissue" column): the page warns (one tissue per project).
+        "tissues_found": (load_tools.tissues_found(run.result("load").obs) if run.status()["load"] == "done" else None),
         "values": values_payload(run),
         "table": table_payload(run),
     }
@@ -1716,6 +1852,7 @@ AGREEMENT_TEXT = {
     consensus_tools.MARKER_CHECK_ONLY: "One check only",
     consensus_tools.CELLTYPIST_ONLY: "One check only",
     consensus_tools.DISAGREE: "Checks disagree",
+    consensus_tools.LEANS_ELSEWHERE: "Checks disagree (CellTypist unsure)",
     consensus_tools.NEITHER: "No confident answer",
 }
 CELLTYPIST_ISSUE_TEXT = {
@@ -1736,6 +1873,10 @@ def final_reason(row, marker_row=None) -> str:
     if a == consensus_tools.DISAGREE:
         return (f"The marker check says {row.marker_label} ({_broad(row.marker_broad_type)}), but {ct} says "
                 f"{_broad(row.celltypist_broad_type)}. Review this cluster yourself.")
+    if a == consensus_tools.LEANS_ELSEWHERE:
+        return (f"The marker check says {row.marker_label} ({_broad(row.marker_broad_type)}), but CellTypist leans "
+                f"towards {row.celltypist_label} ({_broad(row.celltypist_broad_type)}, {pct} of the cells). Compare "
+                "the candidates and review this cluster yourself.")
     if a == consensus_tools.MARKER_CHECK_ONLY:
         return f"Only the marker check is confident. CellTypist {_celltypist_why(row, pct)}."
     marker = STATUS_WORDS.get(row.marker_status, row.marker_status)
@@ -1765,7 +1906,7 @@ CONFIDENCE_TEXT = {consensus_tools.HIGH: "High", consensus_tools.MEDIUM: "Medium
 # The "To review" tab's groups, in order (analyst, 2026-11-13): where the checks disagree first, then
 # one check only, then both agree, then no suggestion. Every cluster is confirmed by the user.
 REVIEW_GROUPS = [
-    {"key": "disagree", "label": "Checks disagree", "agreements": [consensus_tools.DISAGREE],
+    {"key": "disagree", "label": "Checks disagree", "agreements": [consensus_tools.DISAGREE, consensus_tools.LEANS_ELSEWHERE],
      "description": "The two checks point to different cell types. Look at the evidence and give your own label."},
     {"key": "one_check", "label": "One check only",
      "agreements": [consensus_tools.MARKER_CHECK_ONLY, consensus_tools.CELLTYPIST_ONLY],

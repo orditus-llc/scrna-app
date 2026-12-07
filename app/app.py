@@ -16,7 +16,6 @@ happens in the backend (scrna_analysis/).
 from __future__ import annotations
 
 import sys
-import tempfile
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -25,12 +24,12 @@ for folder in (PROJECT_ROOT, APP_DIR):  # so `scrna_analysis` and `payloads` can
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from shiny import App, reactive, render  # noqa: E402
+from shiny import App, reactive, render, ui  # noqa: E402
 from shinyreact import page_react, reactive_output  # noqa: E402
 
 import payloads  # noqa: E402
 import report  # noqa: E402
-from scrna_analysis import export as export_tools  # noqa: E402
+import bundle  # noqa: E402
 from scrna_analysis.params import DEFAULT_PARAMS  # noqa: E402
 from scrna_analysis.pipeline import AnalysisRun  # noqa: E402
 
@@ -61,7 +60,11 @@ DEMO_SAMPLES = {
     "sample_columns": {"sample": "replicate", "condition": "label"},
 }
 
-app_ui = page_react(src_dir=APP_DIR / "www", title="Single-cell analysis")
+# Shiny's own busy indicators are off (analyst, 2026-12-03): its pulse bar at the top showed whenever the server
+# was working on anything (page refreshes after a step, previews), not only while a step ran. The page's own
+# cover ("Running Clustering…", components/BusyOverlay.tsx) shows while a step runs.
+app_ui = page_react(ui.busy_indicators.use(spinners=False, pulse=False, fade=False),
+                    src_dir=APP_DIR / "www", title="Single-cell analysis")
 
 
 def server(input, output, session):
@@ -72,6 +75,7 @@ def server(input, output, session):
     changed = reactive.value(0)  # bumped after every action, so the page refreshes
     notice = reactive.value(None)  # latest message for the user (shown as a pop-up)
     job = reactive.value(None)  # the latest "Run all remaining steps" job (payloads.run_remaining_payload)
+    handled = reactive.value({})  # button input id -> its last click count that has finished (see mark_handled)
     paused = {"before_next_stage": False}  # see _work_through_remaining
 
     def tell_user(text: str, step: str, kind: str = "error") -> None:
@@ -98,14 +102,25 @@ def server(input, output, session):
         """The settings a button sent with its click (the boxes as they were when clicked)."""
         return value.get("settings") if isinstance(value, dict) else None
 
-    def run_with_settings(value, read_settings, action, step: str) -> None:
+    def mark_handled(input_id: str, value) -> None:
+        """Record that this button's click has been dealt with (run, or refused with a message). The page
+        keeps its "Running…" cover until it sees its click here (workflow payload `handled`): Shiny's busy/idle
+        signals can arrive late while a long step blocks the server."""
+        count = value.get("n", 0) if isinstance(value, dict) else (value or 0)
+        handled.set({**handled.get(), input_id: count})
+
+    def run_with_settings(value, read_settings, action, step: str, input_id: str | None = None) -> None:
         """Check the settings a button sent, then run its stage (or explain the problem)."""
         try:
-            settings = read_settings(sent_settings(value), run.params)
-        except payloads.InputError as problem:
-            tell_user(str(problem), step)
-            return
-        attempt(lambda: action(*settings), step=step)
+            try:
+                settings = read_settings(sent_settings(value), run.params)
+            except payloads.InputError as problem:
+                tell_user(str(problem), step)
+                return
+            attempt(lambda: action(*settings), step=step)
+        finally:
+            if input_id:
+                mark_handled(input_id, value)
 
     def filter_boxes():
         """The QC page's filter boxes (a dict), or None before the page has sent them."""
@@ -208,7 +223,7 @@ def server(input, output, session):
     def _run_qc():
         if clicked(input.run_qc()):
             run_with_settings(input.run_qc(), payloads.qc_params_from_browser,
-                              run.compute_qc_metrics, step="quality_control")
+                              run.compute_qc_metrics, step="quality_control", input_id="run_qc")
 
     @reactive.effect
     @reactive.event(input.apply_filter)
@@ -224,8 +239,10 @@ def server(input, output, session):
             suggest = payloads.suggest_params_from_browser(sent_suggest, run.params.suggest) if sent_suggest else None
         except payloads.InputError as problem:
             tell_user(str(problem), "quality_control")
+            mark_handled("apply_filter", value)
             return
         attempt(lambda: run.apply_filter(params, suggest), step="quality_control")
+        mark_handled("apply_filter", value)
 
     # --- Preprocessing and Dimensionality Reduction ----------------------------------------
     @reactive.effect
@@ -233,21 +250,21 @@ def server(input, output, session):
     def _run_preprocess():
         if clicked(input.run_preprocess()):
             run_with_settings(input.run_preprocess(), payloads.preprocess_params_from_browser,
-                              run.preprocess, step="preprocessing")
+                              run.preprocess, step="preprocessing", input_id="run_preprocess")
 
     @reactive.effect
     @reactive.event(input.run_cluster)
     def _run_cluster():
         if clicked(input.run_cluster()):
             run_with_settings(input.run_cluster(), payloads.cluster_params_from_browser,
-                              run.cluster, step="clustering")
+                              run.cluster, step="clustering", input_id="run_cluster")
 
     @reactive.effect
     @reactive.event(input.run_markers)
     def _run_markers():
         if clicked(input.run_markers()):
             run_with_settings(input.run_markers(), payloads.marker_params_from_browser,
-                              run.find_markers, step="marker_genes")
+                              run.find_markers, step="marker_genes", input_id="run_markers")
 
     @reactive.effect
     @reactive.event(input.review_cluster)
@@ -268,21 +285,21 @@ def server(input, output, session):
     def _run_annotation():
         if clicked(input.run_annotation()):
             run_with_settings(input.run_annotation(), payloads.annotation_params_from_browser,
-                              run.annotate, step="cell_type_annotation")
+                              run.annotate, step="cell_type_annotation", input_id="run_annotation")
 
     @reactive.effect
     @reactive.event(input.run_conditions)
     def _run_conditions():
         if clicked(input.run_conditions()):
             run_with_settings(input.run_conditions(), payloads.condition_params_from_browser,
-                              run.compare_conditions, step="compare_conditions")
+                              run.compare_conditions, step="compare_conditions", input_id="run_conditions")
 
     @reactive.effect
     @reactive.event(input.run_reduction)
     def _run_reduction():
         if clicked(input.run_reduction()):
             run_with_settings(input.run_reduction(), payloads.reduction_params_from_browser,
-                              run.reduce_dimensions, step="dimensionality_reduction")
+                              run.reduce_dimensions, step="dimensionality_reduction", input_id="run_reduction")
 
     # --- Run all remaining steps -----------------------------------------------------------
     @reactive.effect
@@ -347,22 +364,23 @@ def server(input, output, session):
     @render.download_button(filename=lambda: payloads.export_file_name(run.file_name, "analyzed", "h5ad"),
                             media_type="application/x-hdf5")
     def download_h5ad():
-        data = export_tools.analyzed_anndata(run)
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "analyzed.h5ad"
-            data.write_h5ad(path, compression="gzip")
-            yield path.read_bytes()
+        yield bundle.h5ad_bytes(run)
 
     @render.download_button(filename=lambda: payloads.export_file_name(run.file_name, "run report", "html"),
                             media_type="text/html")
     def download_report():
         yield report.run_report_html(run, dataset_label).encode("utf-8")
 
+    @render.download_button(filename=lambda: bundle.zip_name(run), media_type="application/zip")
+    def download_all():
+        """Everything in one .zip: the .h5ad, the run report, every table as CSV and a README (bundle.py)."""
+        yield bundle.zip_bytes(run, dataset_label)
+
     # --- Outputs (JSON for the React interface) -------------------------------------------
     @reactive_output
     def workflow():
         changed()
-        return payloads.workflow_payload(run, notice.get(), job.get(), dataset_label)
+        return {**payloads.workflow_payload(run, notice.get(), job.get(), dataset_label), "handled": handled.get()}
 
     @reactive_output
     def qc():

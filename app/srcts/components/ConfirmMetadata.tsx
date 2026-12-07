@@ -224,7 +224,20 @@ export function ConfirmMetadata({ meta }: { meta: MetadataInfo }) {
                 Every other step works.
               </span>
             ) : censusTissues.length > 0 ? (
-              <CensusTissuePicker options={censusTissues} tissue={tissue} onChoose={setTissue} />
+              <>
+                <CensusTissuePicker options={censusTissues} tissue={tissue} onChoose={setTissue} />
+                {meta.tissues_found && (
+                  <span className="text-[13px] font-bold text-accent-text">
+                    Your cells come from {meta.tissues_found.tissues.length} tissues (column “{meta.tissues_found.column}”:{" "}
+                    {meta.tissues_found.tissues.map((t) => `${t.tissue} ${t.n_cells.toLocaleString("en-US")}`).join(", ")}{" "}
+                    cells). Analyze each tissue as a separate project.{" "}
+                    <InfoTip label="Why one tissue per project">
+                      Cell types are compared with reference cells from one tissue, so cells from another tissue would be
+                      matched against the wrong cell types.
+                    </InfoTip>
+                  </span>
+                )}
+              </>
             ) : (
               <span className="text-[13px] font-bold text-accent-text">
                 The list of tissues isn't available on this installation, so the tissue can't be chosen yet.

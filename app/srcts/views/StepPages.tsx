@@ -54,7 +54,7 @@ function PreprocessingContent({ workflow, data, step, onNavigate }: PageProps & 
   const reference = data.settings.reference;
   const [boxes, setBoxes] = useState<PreprocessBoxes>(() => preprocessBoxes(data.settings.current));
   const set = (change: Partial<PreprocessBoxes>) => setBoxes({ ...boxes, ...change });
-  const run = useRunButton<PreprocessBoxes>("run_preprocess", "preprocessing", data, workflow.notice);
+  const run = useRunButton<PreprocessBoxes>("run_preprocess", "preprocessing", data, workflow);
   const changedSinceRun = data.results !== null && !sameAs(boxes, preprocessBoxes(data.settings.current));
   const r = data.results;
 
@@ -319,7 +319,7 @@ function ReductionContent({ workflow, data, step, onNavigate }: PageProps & { da
   const reference = data.settings.reference;
   const [boxes, setBoxes] = useState<ReductionBoxes>(() => reductionBoxes(data.settings.current));
   const set = (change: Partial<ReductionBoxes>) => setBoxes({ ...boxes, ...change });
-  const run = useRunButton<ReductionBoxes>("run_reduction", "dimensionality_reduction", data, workflow.notice);
+  const run = useRunButton<ReductionBoxes>("run_reduction", "dimensionality_reduction", data, workflow);
   const changedSinceRun = data.results !== null && !sameAs(boxes, reductionBoxes(data.settings.current));
   const r = data.results;
 

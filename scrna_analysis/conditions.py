@@ -23,12 +23,13 @@ samples is skipped with the reason. Nothing here knows about any particular data
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 
 import anndata as ad
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import sparse, stats
 
 from scrna_analysis import moderated_t
 from scrna_analysis.params import ConditionParams
@@ -334,6 +335,35 @@ def pseudobulk(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, group:
     return table.round().astype(np.int64), pd.Series(n_cells, dtype=int)
 
 
+def pseudobulk_all(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, group_names: list[str],
+                   sample_names: list[str]) -> dict[str, tuple[pd.DataFrame, pd.Series]]:
+    """`pseudobulk` for every group at once: group -> (counts summed per sample, cells per sample). One
+    sparse matrix product over all cells instead of one pass per group and sample (2026-12-03; same
+    numbers: counts are whole numbers, summed exactly in float64 and rounded as before)."""
+    if list(groups.index.astype(str)) != list(counts.obs_names) or list(samples.index.astype(str)) != list(counts.obs_names):
+        raise ConditionError("The counts and the groups don't line up; re-run the steps from Filtering.")
+    g_index = {g: i for i, g in enumerate(group_names)}
+    s_index = {s: i for i, s in enumerate(sample_names)}
+    g_of = groups.astype(str).map(g_index).to_numpy()
+    s_of = samples.astype(str).map(s_index).to_numpy()
+    use = ~(pd.isna(g_of) | pd.isna(s_of))
+    cells = np.flatnonzero(use)
+    combo = g_of[use].astype(int) * len(sample_names) + s_of[use].astype(int)
+    n_combos = len(group_names) * len(sample_names)
+    indicator = sparse.csr_matrix((np.ones(len(cells)), (combo, cells)), shape=(n_combos, counts.n_obs))
+    x = counts.X if sparse.issparse(counts.X) else sparse.csr_matrix(counts.X)
+    sums = indicator @ x.astype(np.float64)
+    sums = sums.toarray() if sparse.issparse(sums) else np.asarray(sums)
+    n_cells = np.bincount(combo, minlength=n_combos)
+    genes = counts.var_names.astype(str)
+    out = {}
+    for g, i in g_index.items():
+        rows = slice(i * len(sample_names), (i + 1) * len(sample_names))
+        table = pd.DataFrame(sums[rows], index=sample_names, columns=genes)
+        out[g] = (table.round().astype(np.int64), pd.Series(n_cells[rows], index=sample_names, dtype=int))
+    return out
+
+
 def _codes(design: Design, samples: list[str]) -> pd.DataFrame:
     """The design table for PyDESeq2 with safe level names (condition A = reference, B = test; pairs
     p0, p1, …), so any condition or subject name works in its formula."""
@@ -357,9 +387,20 @@ def design_formula(design: Design) -> str:
 def expression_test(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, group: str, design: Design,
                     params: ConditionParams) -> GroupTest:
     """One group's pseudobulk test (PyDESeq2). Samples with fewer than `params.min_cells` of the
-    group's cells are left out (and, when paired, their partner too); too few samples -> skipped."""
+    group's cells are left out (and, when paired, their partner too); too few samples -> skipped.
+    (`compare_conditions` does the same for all groups at once, in parallel.)"""
     names = list(design.samples.index)
-    _, n_cells = pseudobulk(counts, groups, samples, group, names)
+    table, n_cells = pseudobulk_all(counts, groups, samples, [group], names)[group]
+    prepared = _prepare_group(group, table, n_cells, design, params)
+    if isinstance(prepared, GroupTest):
+        return prepared
+    return _finish_group(prepared, _run_deseq(*prepared["job"]))
+
+
+def _prepare_group(group: str, table: pd.DataFrame, n_cells: pd.Series, design: Design,
+                   params: ConditionParams) -> GroupTest | dict:
+    """Which samples one group's test uses, and its DESeq2 job; or the reason it can't be tested."""
+    names = list(design.samples.index)
     keep = [s for s in names if n_cells[s] >= params.min_cells]
     if design.paired:
         pair = design.samples["pair"]
@@ -381,34 +422,55 @@ def expression_test(counts: ad.AnnData, groups: pd.Series, samples: pd.Series, g
             return GroupTest(group=group, status=TOO_FEW_SAMPLES, samples_used=tuple(keep), samples_left_out=left_out,
                              reason=(f"With the samples that have at least {params.min_cells} cells of this group, "
                                      f"{design.adjust_for} can't be told apart from the condition ({problem})."))
-    table, _ = pseudobulk(counts, groups, samples, group, keep)
+    table = table.loc[keep]
     table = table.loc[:, table.sum(axis=0) >= params.min_gene_counts]
     if table.shape[1] == 0:
         return GroupTest(group=group, status=TOO_FEW_SAMPLES, samples_used=tuple(keep), samples_left_out=left_out,
                          reason=f"No gene has at least {params.min_gene_counts} counts in this group's samples.")
+    return {"group": group, "keep": tuple(keep), "left_out": left_out, "n_genes": int(table.shape[1]),
+            "job": (table, _codes(design, keep), design_formula(design), params.max_adj_p)}
+
+
+def _run_deseq(table: pd.DataFrame, meta: pd.DataFrame, formula: str, alpha: float) -> pd.DataFrame:
+    """PyDESeq2 on one group's pseudobulk table (samples × genes): the condition's effect (B vs A) per gene.
+    A plain function of its inputs, so groups can run in separate processes."""
     from pydeseq2.dds import DeseqDataSet
     from pydeseq2.ds import DeseqStats
 
     logging.getLogger("pydeseq2").setLevel(logging.WARNING)
-    meta = _codes(design, keep)
-    formula = design_formula(design)
     dds = DeseqDataSet(counts=table, metadata=meta, design=formula, quiet=True, n_cpus=1)
     dds.deseq2()
-    res = DeseqStats(dds, contrast=["condition", "B", "A"], alpha=params.max_adj_p, quiet=True, n_cpus=1)
+    res = DeseqStats(dds, contrast=["condition", "B", "A"], alpha=alpha, quiet=True, n_cpus=1)
     res.summary()
     df = res.results_df.rename(columns={"baseMean": "base_mean", "log2FoldChange": "log2_fold_change",
                                         "lfcSE": "lfc_se", "pvalue": "p", "padj": "adj_p"})
     df = df.rename_axis("gene").reset_index()[["gene", "base_mean", "log2_fold_change", "lfc_se", "stat", "p", "adj_p"]]
-    df = df.sort_values(["p", "gene"], na_position="last", kind="mergesort").reset_index(drop=True)
-    return GroupTest(group=group, status=TESTED, samples_used=tuple(keep), samples_left_out=left_out,
-                     n_genes_tested=int(table.shape[1]), results=df)
+    return df.sort_values(["p", "gene"], na_position="last", kind="mergesort").reset_index(drop=True)
+
+
+def _finish_group(prepared: dict, results: pd.DataFrame) -> GroupTest:
+    return GroupTest(group=prepared["group"], status=TESTED, samples_used=prepared["keep"],
+                     samples_left_out=prepared["left_out"], n_genes_tested=prepared["n_genes"], results=results)
+
+
+# Groups' DESeq2 tests run side by side in this many worker processes (the app's own rule, 2026-12-03: each
+# group is independent; 4 = the performance cores of the development Mac). Results don't depend on it.
+DESEQ_WORKERS = min(4, os.cpu_count() or 1)
+
+
+def _run_all(jobs: list[tuple], workers: int) -> list[pd.DataFrame]:
+    if workers <= 1 or len(jobs) <= 1:
+        return [_run_deseq(*job) for job in jobs]
+    from joblib import Parallel, delayed
+
+    return Parallel(n_jobs=min(workers, len(jobs)), backend="loky")(delayed(_run_deseq)(*job) for job in jobs)
 
 
 # --- Both --------------------------------------------------------------------------------------------------
 
 def compare_conditions(counts: ad.AnnData, obs: pd.DataFrame, sample_key: str, condition_key: str,
                        params: ConditionParams, groups_to_test: list[str] | None = None,
-                       raw_counts: bool = True) -> ComparisonSummary:
+                       raw_counts: bool = True, workers: int = DESEQ_WORKERS) -> ComparisonSummary:
     """Both tests. `counts`: raw counts of the analyzed cells (all genes kept after QC); `obs`: the
     same cells with the sample, condition, group and (if paired) subject columns. `groups_to_test`:
     the groups for the expression test (None = all). `raw_counts=False` (normalized input): only the
@@ -428,7 +490,11 @@ def compare_conditions(counts: ad.AnnData, obs: pd.DataFrame, sample_key: str, c
         expression = {g: GroupTest(group=g, status=NEEDS_RAW_COUNTS, samples_used=(), samples_left_out=(),
                                    reason=NEEDS_RAW_COUNTS_TEXT) for g in chosen}
         return ComparisonSummary(design=design, composition=composition, expression=expression)
-    expression = {g: expression_test(counts, obs[params.group_by], obs[sample_key], g, design, params) for g in chosen}
+    sums = pseudobulk_all(counts, obs[params.group_by], obs[sample_key], chosen, list(design.samples.index))
+    prepared = {g: _prepare_group(g, *sums[g], design, params) for g in chosen}
+    to_run = [g for g in chosen if isinstance(prepared[g], dict)]
+    results = dict(zip(to_run, _run_all([prepared[g]["job"] for g in to_run], workers)))
+    expression = {g: _finish_group(prepared[g], results[g]) if g in results else prepared[g] for g in chosen}
     return ComparisonSummary(design=design, composition=composition, expression=expression)
 
 

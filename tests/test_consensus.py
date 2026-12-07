@@ -141,7 +141,8 @@ def test_the_stage_keeps_both_labels_on_the_cells(annotated):
     assert sum(summary["label_counts"].values()) == obs.shape[0] == sum(summary["marker_label_counts"].values())
     assert sum(summary["agreement_counts"].values()) == len(final)
     record = json.loads(annotated.result("annotate").uns[annotation.RECORD_KEY])
-    assert record["consensus"]["settings"] == {"min_celltypist_share": 0.5, "min_celltypist_gene_match": 0.5}
+    assert record["consensus"]["settings"] == {"min_celltypist_share": 0.5, "min_celltypist_gene_match": 0.5,
+                                               "min_celltypist_lean": 0.3}
     assert [r["final_label"] for r in record["consensus"]["clusters"]] == final.tolist()
 
 
@@ -180,7 +181,7 @@ def test_confidence_and_review_groups():
     import payloads
 
     assert cs.CONFIDENCE == {cs.AGREE: cs.HIGH, cs.MARKER_CHECK_ONLY: cs.MEDIUM, cs.CELLTYPIST_ONLY: cs.MEDIUM,
-                             cs.DISAGREE: cs.LOW, cs.NEITHER: cs.LOW}
+                             cs.DISAGREE: cs.LOW, cs.LEANS_ELSEWHERE: cs.LOW, cs.NEITHER: cs.LOW}
     assert [g["key"] for g in payloads.REVIEW_GROUPS] == ["disagree", "one_check", "agree", "no_suggestion"]
     grouped = [a for g in payloads.REVIEW_GROUPS for a in g["agreements"]]
     assert sorted(grouped) == sorted(cs.AGREEMENTS)
@@ -240,3 +241,24 @@ def test_the_stage_picks_the_celltypist_model(raw_data_path):
     assert run.metadata["stage"] == "developing" and "Developing" in payloads.metadata_text(run.metadata)
     run.confirm_metadata("mouse", "brain")
     assert run.params.annotation.celltypist.model == "Mouse_Whole_Brain.pkl" and run.metadata["stage"] is None
+
+
+def test_celltypist_leaning_to_another_type_is_flagged():
+    """A confident marker check with CellTypist unsure but leaning (≥ 30% of cells) to a different broad type is
+    flagged: the marker check's label stays, with low confidence, among the disagreements (2026-12-04)."""
+    final = cs.combine(
+        marker(("0", "naive B cell", "confident"), ("1", "classical monocyte", "confident"),
+               ("2", "naive B cell", "confident"), ("3", "naive B cell", "confident")),
+        MARKER_BROAD,
+        celltypist(("0", "Monocytes", 0.47), ("1", "Monocytes", 0.35), ("2", "Monocytes", 0.29), ("3", "Mono-mac", 0.45)),
+        CT_BROAD, gene_match=0.7, params=P).set_index("cluster")
+    assert final.loc["0", ["final_label", "agreement"]].tolist() == ["naive B cell", cs.LEANS_ELSEWHERE]
+    assert cs.CONFIDENCE[cs.LEANS_ELSEWHERE] == cs.LOW
+    assert final.loc["1", "agreement"] == cs.MARKER_CHECK_ONLY  # leans to the same broad type: nothing to flag
+    assert final.loc["2", "agreement"] == cs.MARKER_CHECK_ONLY  # 29%: below the lean limit
+    assert final.loc["3", "agreement"] == cs.MARKER_CHECK_ONLY  # too vague a label to compare
+    import payloads
+    rows = {r["cluster"]: r for r in payloads.final_rows(final.reset_index())}
+    assert rows["0"]["review_group"] == "disagree" and rows["0"]["confidence"] == cs.LOW
+    assert "leans towards Monocytes" in rows["0"]["reason"] and "47%" in rows["0"]["reason"]
+    assert payloads.AGREEMENT_TEXT[cs.LEANS_ELSEWHERE] == "Checks disagree (CellTypist unsure)"

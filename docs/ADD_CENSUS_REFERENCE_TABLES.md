@@ -10,6 +10,42 @@ Short summary:
 4. **Use**: the app reads those tables from disk exactly as it does now. The Census marker check then runs for every tissue in the picker, not just CellTypist.
 5. **Update**: about once a year, when Census puts out a new version, you change one date in params.py, run the workflow again, publish the new release, and deploy. Every app version in between reuses the same tables.
 
+## Start here: what's left (handoff, 2026-12-08)
+
+Branch `census-prebuilt-tables`. Steps 0–2 of section 3 are done: the build script is tested locally on
+the largest tissue (human brain: 119 min, 4.9 GB) and on a tissue with no data (human saliva: no table,
+exits cleanly). Read sections 1–2 first for the why; section 3 has the details for each step below.
+
+1. **Write the workflow** `.github/workflows/build_census_tables.yml` (section 3, step 3; the YAML there
+   is a sketch with two gaps to fill):
+   - *Install step:* the same pinned packages as the `Dockerfile` (e.g. with `mamba-org/setup-micromamba`),
+     then `pip install cellxgene-census==1.18.0 tiledbsoma==2.3.0`.
+   - *`list` step:* a few lines of Python that print `tag=census-<CensusMarkerParams.release>` and
+     `pairs=<JSON list of {"species", "tissue"}>` from `tissues.json` into `$GITHUB_OUTPUT`.
+   - Suggested: an optional `workflow_dispatch` input to build only one tissue, so the first run can
+     be a small, fast test (e.g. `mouse tongue`) before all 107.
+2. **Merge the workflow to `main`.** GitHub only shows the **Run workflow** button for workflows on the
+   default branch.
+3. **Run it** (section 3, step 4): a one-tissue test first, then all. Fix and **Re-run failed jobs**
+   until all are green. Jobs for tissues without enough data pass with "No table saved"; that's expected.
+4. **Check and publish** the draft release `census-2025-11-08`. After publishing, never edit it.
+5. **Write `scripts/download_census_tables.py`** (section 3,
+   step 5): download the published release into `data/markers/census/2025-11-08/`, fail if it's missing
+   or a draft. Test it locally, then the app's tissue picker should list most tissues under
+   "Census reference ready". **Merge only after step 4.**
+6. **Deploy** (`docs/UPDATING_DEPLOYMENT.md`) and check in the app (section 3, steps 6–7).
+7. Optional, after deploy: in `app/srcts/components/ConfirmMetadata.tsx`, drop "yet" from the tissue
+   picker's "No Census reference yet" group label and the note under it (with all tissues built, a
+   missing table means Census has too little data, not that it's coming).
+
+**Rules that keep this reproducible:**
+- Never upload table files with `--clobber`, and never edit a published release. A mistake means a new
+  tag (section 4).
+- Keep the build's package pins identical to the `Dockerfile`'s.
+- Don't change `CensusMarkerParams` (params.py) settings without a new release tag: the tables record
+  the settings they were built with.
+- Tick the checkboxes in section 3 as you go.
+
 ## 1. Architectural overview and goals
 
 **Goal:** the deployed app should have a CELLxGENE Census marker table for every human and mouse tissue,

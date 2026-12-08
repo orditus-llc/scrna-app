@@ -39,7 +39,7 @@ def main() -> None:
         parser.error("give a species and a tissue, or --tissues")
     start = time.time()
     path = build_marker_table(args.species, args.tissue, params, log=lambda m: print(m, flush=True))
-    print(f"Done in {(time.time() - start) / 60:.1f} minutes: {path}")
+    print(f"Done in {(time.time() - start) / 60:.1f} minutes: {path or 'no table (see above)'}")
 
 
 if __name__ == "__main__":

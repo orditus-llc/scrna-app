@@ -16,3 +16,12 @@ Checked: 2026-12-03
 
 ## CellTypist models
 - The CellTypist software is MIT licensed; the models state no licence (celltypist.org asks to cite Domínguez Conde et al. 2022 and Xu et al. 2023).
+
+## CELLxGENE Census marker tables
+- Built by `scripts/build_census_markers.py` from Census release 2025-11-08 and published as GitHub release assets of this repo (`census-<release>`). Census data is CC BY 4.0: sharing derived tables, including publicly, is allowed with credit.
+- Credit: every table's provenance JSON carries the citation, and the release notes state the source and licence.
+- Citation: CZ CELLxGENE Discover, Census (CZI Single-Cell Biology Program et al. 2023); Nucleic Acids Research 53(D1):D886 (2025).
+
+## Cell Ontology
+- CC BY 4.0. Pinned release 2026-11-13 (`scripts/download_cell_ontology.py`), used by the Census tables and the app.
+- Citation: Diehl AD, et al. The Cell Ontology 2016. Journal of Biomedical Semantics 7:44 (2016).

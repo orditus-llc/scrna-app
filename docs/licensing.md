@@ -23,5 +23,5 @@ Checked: 2026-12-03
 - Citation: CZ CELLxGENE Discover, Census (CZI Single-Cell Biology Program et al. 2023); Nucleic Acids Research 53(D1):D886 (2025).
 
 ## Cell Ontology
-- CC BY 4.0. Pinned release 2026-11-13 (`scripts/download_cell_ontology.py`), used by the Census tables and the app.
+- CC BY 4.0. The newest release, downloaded by `scripts/download_cell_ontology.py` and used by the Census tables and the app; each table records the release it was built with.
 - Citation: Diehl AD, et al. The Cell Ontology 2016. Journal of Biomedical Semantics 7:44 (2016).

@@ -131,8 +131,8 @@ has to check and publish the draft anyway.
 - **The app never depends on GitHub or Census while running.** The tables are local files, read
   instantly, with no network failure point for users.
 - **Reproducible.** One release per Census version, built by one code version with one set of
-  settings, pinned packages (the Dockerfile's, plus `cellxgene-census==1.18.0`) and a pinned Cell
-  Ontology (2026-11-13). Published releases never change, so the same upload gets the same labels until
+  settings, pinned packages (the Dockerfile's, plus `cellxgene-census==1.18.0`) and the newest Cell
+  Ontology on build day (each table records which release). Published releases never change, so the same upload gets the same labels until
   we deliberately ship a new release. This is what the supervisor's
   [Census build plan](Census_reference_build_plan.md) requires.
 - **No half-built data reaches users.** Drafts can't be downloaded publicly, and the download script
@@ -160,12 +160,20 @@ has to check and publish the draft anyway.
       *Why:* the Wilcoxon scores and gene rankings can shift between scanpy/numpy/anndata versions. If
       GitHub built the tables with different versions than the app runs, the same data could give
       different markers. Matching pins make the build reproducible and match what the app was tested with.
-- [x] **Cell Ontology pinned** to release 2026-11-13 with a SHA-256 check (`scripts/download_cell_ontology.py`),
-      identical to the copy the app already uses.
-      *Why:* the ontology decides which cell types are "related" (a type is never compared against its
-      own parent or children) and how labels roll up. The script used to fetch "latest", so the tables
-      built on GitHub and the ontology inside the Docker image could come from different releases and
-      disagree. Pinning one release, with a fingerprint check, keeps both identical.
+- [x] **Cell Ontology: always the newest release** (team decision, 2026-12-10).
+      `scripts/download_cell_ontology.py` checks the newest release's version and replaces an older
+      local copy; each table's provenance records the release it was built with.
+      *Why:* stays current with the ontology's corrections and new cell types without manual updates.
+      *What it changes:* the ontology decides which cell types are "related" (a type is never compared
+      against its own parent or children) and how labels roll up. Moving from 2026-06-08 to 2026-11-13
+      left the tests and the PBMC 3k demo unchanged but changed 1 of 16 mouse brain clusters (Cajal-Retzius
+      cell -> Unresolved: the newer "interneuron (sensu lato)" is now its parent, so it borrows interneuron
+      marker genes). That borrowing is to be fixed separately.
+- [ ] **To decide: keep the app's ontology and the tables' in step.** The tables are built on GitHub
+      with the newest release on build day, but the Docker build downloads the ontology again from
+      obolibrary.org. If a new release comes out in between, the app and its tables use different
+      releases. Suggestion: the workflow uploads the `cl-basic.obo` it used to the same release, and the
+      Docker build takes that copy.
 - [x] **Licensing:** Census and Cell Ontology entries in `docs/licensing.md`.
       *Why:* the tables are published in a public GitHub release, which is redistribution. Both sources
       are CC BY 4.0, which allows that only with credit. The entries record the licence and citation.

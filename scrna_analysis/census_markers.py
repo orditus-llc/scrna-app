@@ -96,7 +96,10 @@ def choose_cell_types(cells: pd.DataFrame, params: CensusMarkerParams) -> pd.Dat
     the cell types to use: not vague, at least `min_cells` cells from at least `min_studies` studies.
     One row per type: cell_type, ontology_id, n_cells, n_studies (most cells first)."""
     vague = {v.lower() for v in params.vague_labels}
-    usable = cells[~cells["cell_type"].astype(str).str.lower().isin(vague)]
+    # Checked once per distinct label, not per cell: a per-cell lowercase copy of 18.5M human brain
+    # cells' labels needed ~7 GB.
+    labels = cells["cell_type"].astype("category")
+    usable = cells[~labels.isin([c for c in labels.cat.categories if str(c).lower() in vague])]
     per = (usable.groupby(["cell_type", "cell_type_ontology_term_id"], observed=True)
            .agg(n_cells=("dataset_id", "size"), n_studies=("dataset_id", "nunique")).reset_index()
            .rename(columns={"cell_type_ontology_term_id": "ontology_id"}))
@@ -241,7 +244,8 @@ def cell_type_terms(provenance: dict) -> dict[str, str]:
 
 # --- Fetching reference cells from Census (needs the internet) ----------------------------------
 
-def fetch_reference(species: str, tissue: str, params: CensusMarkerParams, log=print) -> tuple[ad.AnnData, pd.DataFrame, dict]:
+def fetch_reference(species: str, tissue: str, params: CensusMarkerParams,
+                    log=print) -> tuple[ad.AnnData | None, pd.DataFrame, dict]:
     """The reference cells for one species and Census tissue (`tissue_general`, e.g. "blood"):
     healthy (`disease == 'normal'`), primary (each cell once) cells; types chosen by
     `choose_cell_types`; a sample of each (`sample_cells`); raw counts and gene names. Returns the
@@ -259,6 +263,8 @@ def fetch_reference(species: str, tissue: str, params: CensusMarkerParams, log=p
         types = choose_cell_types(cells, params)
         ids = sample_cells(cells, types, params)
         log(f"{len(types)} cell types pass the rule; fetching {len(ids):,} cells…")
+        if len(types) < 2:  # nothing to compare a type with (rare tissues, e.g. human saliva: 0 cells)
+            return None, types, {"value_filter": query, "census_version": params.release}
         reference = cellxgene_census.get_anndata(
             census, organism={"human": "Homo sapiens", "mouse": "Mus musculus"}[species], obs_coords=ids,
             obs_column_names=["cell_type", "cell_type_ontology_term_id", "dataset_id"],
@@ -269,12 +275,21 @@ def fetch_reference(species: str, tissue: str, params: CensusMarkerParams, log=p
 
 
 def build_marker_table(species: str, tissue: str, params: CensusMarkerParams = CensusMarkerParams(),
-                       folder: str | Path = CENSUS_DIR, ontology_path: str | Path = ONTOLOGY_FILE, log=print) -> Path:
-    """Fetch, compute and save one table; returns its path."""
+                       folder: str | Path = CENSUS_DIR, ontology_path: str | Path = ONTOLOGY_FILE,
+                       log=print, fetch=None) -> Path | None:
+    """Fetch, compute and save one table; returns its path. None, and nothing saved, when the tissue
+    has no markers to give (fewer than two usable cell types, or none with markers), so the app
+    shows "no table" for it. `fetch`: replaces `fetch_reference` in tests."""
     ontology = read_cell_ontology(ontology_path)
-    reference, types, query = fetch_reference(species, tissue, params, log)
-    log("Computing marker genes…")
-    table = compute_marker_table(reference, ontology, params)
+    reference, types, query = (fetch or fetch_reference)(species, tissue, params, log)
+    table = None
+    if reference is not None:
+        log("Computing marker genes…")
+        table = compute_marker_table(reference, ontology, params)
+    if table is None or table.empty:
+        log(f"No table saved: {species} {tissue} has no cell types with markers under the rule "
+            f"(≥{params.min_cells} cells from ≥{params.min_studies} studies, ≥2 types to compare).")
+        return None
     path = table_path(species, tissue, params.release, folder)
     provenance = {
         "source": "CZ CELLxGENE Census", "census_version": params.release, "species": species, "tissue": tissue,

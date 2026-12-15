@@ -1,0 +1,179 @@
+# Builds the CELLxGENE Census marker tables on GitHub's machines, one job per species + tissue, and
+# uploads them to a DRAFT release named census-<Census release> (e.g. census-2025-11-08). A person
+# checks the draft and publishes it; scripts/download_census_tables.py then puts the tables into the
+# app when the server builds it. Plan and reasons: docs/ADD_CENSUS_REFERENCE_TABLES.md.
+#
+# Run: GitHub -> Actions -> "Build Census marker tables" -> Run workflow (only offered on main).
+#   "only" empty = every tissue Census lists (human + mouse); or e.g. "human/blood, human/lung, mouse/brain".
+# Re-running is safe: a tissue whose table is already on the release is skipped.
+
+name: Build Census marker tables
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Only these tissues, as "species/tissue" separated by commas (empty = all)'
+        required: false
+        default: ""
+
+permissions:
+  contents: write  # create the draft release and upload to it
+
+concurrency: build-census-tables  # never two runs uploading to the same release at once
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+defaults:
+  run:
+    shell: bash -el {0}  # login shell, so the micromamba environment is active in every step
+
+jobs:
+  tissues:
+    name: List tissues, prepare the release
+    runs-on: ubuntu-latest
+    outputs:
+      pairs: ${{ steps.list.outputs.pairs }}
+      tag: ${{ steps.list.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same pins as the Dockerfile (keep the two lists identical), plus the Census packages.
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: census
+          cache-environment: true
+          create-args: >-
+            -c conda-forge
+            python=3.11.17
+            scanpy=1.11.5 anndata=0.12.19 numpy=2.4.6 scipy=1.17.1 pandas=2.3.3
+            scikit-learn=1.9.1 statsmodels=0.15.0 umap-learn=0.5.12 pynndescent=0.6.0
+            leidenalg=0.12.0 python-igraph=1.0.0 numba=0.68.0 h5py=3.16.0 matplotlib=3.10.9 seaborn
+            openpyxl requests pip
+      - run: pip install cellxgene-census==1.18.0 tiledbsoma==2.3.0
+
+      # Census's list of tissues (saved as data/markers/census/<release>/tissues.json).
+      - run: python scripts/build_census_markers.py --tissues
+
+      - name: Choose the tissues to build
+        id: list
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          python - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          from scrna_analysis.params import CensusMarkerParams
+          release = CensusMarkerParams.release
+          listed = json.load(open(f"data/markers/census/{release}/tissues.json"))["tissues"]
+          pairs = [{"species": s, "tissue": t["tissue"]} for s in ("human", "mouse") for t in listed[s]]
+          only = [x.strip() for x in os.environ["ONLY"].split(",") if x.strip()]
+          if only:
+              wanted = {tuple(x.split("/", 1)) for x in only}
+              unknown = wanted - {(p["species"], p["tissue"]) for p in pairs}
+              if unknown:
+                  raise SystemExit(f"Not in Census's tissue list: {sorted(unknown)}")
+              pairs = [p for p in pairs if (p["species"], p["tissue"]) in wanted]
+          print(f"tag=census-{release}")
+          print(f"pairs={json.dumps(pairs)}")
+          EOF
+          cat "$GITHUB_OUTPUT"
+
+      - name: Create the draft release (or check the existing one is still a draft)
+        env:
+          TAG: ${{ steps.list.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" != "true" ]; then
+              echo "$TAG is already published, and published releases are never changed."
+              echo "Make a new tag (e.g. $TAG.1) for a fix; see the plan, section 4."
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --draft --latest=false \
+              --title "Census marker tables ${TAG#census-}" \
+              --notes "Marker tables built from CELLxGENE Census ${TAG#census-} by scripts/build_census_markers.py (workflow run ${{ github.run_id }}). Census data: CC BY 4.0. Cell Ontology: CC BY 4.0 (cl-basic.obo in this release is the copy used)."
+          fi
+          gh release upload "$TAG" data/markers/census/*/tissues.json --clobber
+
+      # One Cell Ontology for the whole release: the copy already on the draft if there is one (so a
+      # re-run, even weeks later, uses the same version as the tables already built), otherwise the
+      # newest release, which is then saved on the draft.
+      - name: Fix the Cell Ontology for this release
+        env:
+          TAG: ${{ steps.list.outputs.tag }}
+        run: |
+          mkdir -p data/markers
+          if gh release view "$TAG" --json assets -q '.assets[].name' | grep -qx "cl-basic.obo"; then
+            gh release download "$TAG" --pattern cl-basic.obo --dir data/markers
+            echo "Using the Cell Ontology already on $TAG."
+          else
+            python scripts/download_cell_ontology.py
+            gh release upload "$TAG" data/markers/cl-basic.obo
+          fi
+          grep -m1 "^data-version:" data/markers/cl-basic.obo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cell-ontology
+          path: data/markers/cl-basic.obo
+
+  build:
+    name: ${{ matrix.species }} ${{ matrix.tissue }}
+    needs: tissues
+    runs-on: ubuntu-latest  # 4 CPUs, 16 GB (human brain peaked at 4.9 GB)
+    timeout-minutes: 300    # human brain took ~2 h locally; GitHub's limit is 360
+    strategy:
+      fail-fast: false      # one tissue failing doesn't stop the others
+      max-parallel: 10      # be gentle with the Census servers
+      matrix:
+        include: ${{ fromJSON(needs.tissues.outputs.pairs) }}
+    env:
+      TAG: ${{ needs.tissues.outputs.tag }}
+      SPECIES: ${{ matrix.species }}
+      TISSUE: ${{ matrix.tissue }}
+    steps:
+      - name: Skip if this table is already on the release
+        id: check
+        run: |
+          name="${SPECIES}_${TISSUE// /_}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx "$name.tsv.gz"; then
+            echo "Already built: $name"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
+      - uses: mamba-org/setup-micromamba@v2
+        if: steps.check.outputs.skip != 'true'
+        with:
+          environment-name: census
+          cache-environment: true
+          create-args: >-
+            -c conda-forge
+            python=3.11.17
+            scanpy=1.11.5 anndata=0.12.19 numpy=2.4.6 scipy=1.17.1 pandas=2.3.3
+            scikit-learn=1.9.1 statsmodels=0.15.0 umap-learn=0.5.12 pynndescent=0.6.0
+            leidenalg=0.12.0 python-igraph=1.0.0 numba=0.68.0 h5py=3.16.0 matplotlib=3.10.9 seaborn
+            openpyxl requests pip
+      - if: steps.check.outputs.skip != 'true'
+        run: pip install cellxgene-census==1.18.0 tiledbsoma==2.3.0
+      - uses: actions/download-artifact@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          name: cell-ontology
+          path: data/markers
+
+      - name: Build and upload
+        if: steps.check.outputs.skip != 'true'
+        env:
+          NAME: ${{ steps.check.outputs.name }}
+        run: |
+          python scripts/build_census_markers.py "$SPECIES" "$TISSUE"
+          files=(data/markers/census/*/"$NAME".tsv.gz data/markers/census/*/"$NAME".json)
+          if [ -f "${files[0]}" ]; then
+            gh release upload "$TAG" "${files[@]}"
+          else
+            echo "No table for $SPECIES $TISSUE (too few cell types in Census); nothing uploaded."
+          fi

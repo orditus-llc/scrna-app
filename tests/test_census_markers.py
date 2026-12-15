@@ -289,3 +289,13 @@ def test_ribosomal_and_mitochondrial_genes_are_never_markers(ontology):
     adata.var_names = ["BGENE", "NAIVE", "RPL13A", "NKGENE"] + [f"BG{i}" for i in range(40)]  # TGENE renamed
     table = cm.compute_marker_table(adata, ontology, CensusMarkerParams(top_n_genes=3))
     assert "RPL13A" not in set(table["gene"])
+
+
+def test_tissues_without_enough_cell_types_save_no_table(tmp_path, ontology):
+    params = CensusMarkerParams()
+    none_pass = lambda *a: (None, pd.DataFrame(), {})  # e.g. human saliva: 0 healthy cells in Census
+    one_type = made_up_reference(ontology)
+    one_type = one_type[one_type.obs["cell_type"] == "T cell"].copy()  # nothing to compare it with
+    for fetch in (none_pass, lambda *a: (one_type, pd.DataFrame(), {})):
+        assert cm.build_marker_table("human", "saliva", params, tmp_path, fetch=fetch, log=lambda m: None) is None
+    assert not list(tmp_path.rglob("*.tsv.gz"))

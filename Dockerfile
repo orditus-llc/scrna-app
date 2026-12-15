@@ -1,6 +1,11 @@
 # Build:  docker build -t scrna-app .
 # Run:    docker run -d --name scrna-app --restart unless-stopped \
-#           -p 8002:8000 --memory 12g --cpus 4 scrna-app
+#           -p 8002:8000 --memory 12g --cpus 4 \
+#           -v /srv/scrna-data/cellmarker:/srv/scrna/data/markers/cellmarker:ro scrna-app
+# CellMarker 2.0 can't be downloaded by a script and isn't in the repo (free for academic use only),
+#   so its two Excel files live on the server and -v lends them to the app, read-only
+#   (one-time copy: docs/UPDATING_DEPLOYMENT.md, "One-time setup"). Without them the app still runs
+#   and its marker check says CellMarker isn't installed.
 # Open:   http://<server-ip>:8002
 # Update: git pull && docker build -t scrna-app . && docker rm -f scrna-app && (run command above)
 # Logs:   docker logs -f scrna-app
@@ -33,7 +38,10 @@ RUN micromamba install -y -n base -c conda-forge \
       shiny=1.8.0 uvicorn openpyxl requests pip \
  && micromamba clean -afy
 ARG MAMBA_DOCKERFILE_ACTIVATE=1
-RUN pip install --no-cache-dir celltypist==1.7.1 harmonypy==2.1.0 shinyreact==0.1.0
+# pydeseq2: Compare Conditions' gene changes; rds2py + biocutils: reading R files (.rds/.RData).
+# Loaded only when used, so a missing one doesn't stop the app from starting; keep them here.
+RUN pip install --no-cache-dir celltypist==1.7.1 harmonypy==2.1.0 shinyreact==0.1.0 \
+      pydeseq2==0.5.4 rds2py==0.10.6 biocutils==0.5.1
 # ponytail: cellxgene-census skipped, only scripts/build_census_markers.py uses it.
 
 # Demo datasets, marker databases, ontology, CellTypist models -> data/ (cached layer).

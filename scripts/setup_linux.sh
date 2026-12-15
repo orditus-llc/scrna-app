@@ -36,7 +36,8 @@ conda install -y -n scrna -c conda-forge \
   shiny=1.8.0 uvicorn pytest openpyxl requests pip
 
 # --- 5. Install the pip-only packages into "scrna": cell typing, Census, batch correction, React bridge ---
-conda run -n scrna pip install celltypist==1.7.1 harmonypy==2.1.0 shinyreact==0.1.0
+conda run -n scrna pip install celltypist==1.7.1 harmonypy==2.1.0 shinyreact==0.1.0 \
+  pydeseq2==0.5.4 rds2py==0.10.6 biocutils==0.5.1
 # Census (only used to build reference markers) depends on tiledbsoma, which may lack wheels on
 # some CPUs (e.g. aarch64); a failure here is a warning, not fatal.
 conda run -n scrna pip install cellxgene-census==1.18.0 \

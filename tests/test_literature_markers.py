@@ -83,13 +83,20 @@ def test_census_merged_with_cellguide(run):
     run.annotate(run.original_annotation)  # back to the default for the other tests
 
 
-def test_literature_only_for_a_tissue_without_a_census_table(run):
-    result = run.annotate(with_literature(run, ["cellguide"], tissue="lung"))
-    db = result.summary["database"]
-    assert db["literature_only"] is True and db["name"] == marker_sources.CELLGUIDE
-    assert result.summary["n_cell_types_tested"] > 0 and not result.summary["no_reference"]
-    no_lit = run.annotate(with_literature(run, [], tissue="lung"))
-    assert no_lit.summary["no_reference"]  # without the literature lists, as before: no marker check
+def test_literature_only_for_a_tissue_without_a_census_table(run, tmp_path):
+    # An empty Census folder, so "no table for this tissue" holds however many tables are installed
+    # (lung was the example until its table was built on 2026-12-04).
+    saved = run.census_dir
+    run.census_dir = tmp_path
+    try:
+        result = run.annotate(with_literature(run, ["cellguide"], tissue="lung"))
+        db = result.summary["database"]
+        assert db["literature_only"] is True and db["name"] == marker_sources.CELLGUIDE
+        assert result.summary["n_cell_types_tested"] > 0 and not result.summary["no_reference"]
+        no_lit = run.annotate(with_literature(run, [], tissue="lung"))
+        assert no_lit.summary["no_reference"]  # without the literature lists, as before: no marker check
+    finally:
+        run.census_dir = saved
     run.annotate(run.original_annotation)
 
 

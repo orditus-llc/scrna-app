@@ -278,7 +278,7 @@ jobs:
 `tissues.json` is the only file uploaded with `--clobber`, and only while the release is a draft.
 A tissue with no table (step 2) uploads nothing and is rebuilt on every re-run; that's harmless.
 
-- [ ] workflow written and merged to `main`
+- [x] workflow written and merged to `main` (2026-12-15)
 
 ### Step 4: run the workflow and publish the release
 
@@ -288,18 +288,23 @@ A tissue with no table (step 2) uploads nothing and is rebuilt on every re-run; 
    plus a `.tsv.gz` and `.json` per tissue that has a table.
 4. Click **Publish release**. Never edit or re-upload its files after this.
 
-- [ ] all jobs green
-- [ ] release published
+- [x] all jobs green (2026-12-15: 108 jobs, 47 min; 57 of 107 tissues have a table, 41 human + 16 mouse;
+  the other 50 have too few cell types with ≥100 cells from ≥2 studies)
+- [x] release published (2026-12-16, after checking every table's fingerprint, ontology version and contents)
 
 ### Step 5: add the download script (`scripts/download_census_tables.py`)
 
 - Reads the tag from `CensusMarkerParams.release`.
 - Fails with a clear message if the release is missing or still a draft.
-- Downloads every asset into `data/markers/census/<release>/`. The app's SHA-256 check covers integrity.
+- Downloads the tables, their `.json` files and `tissues.json` into a temporary folder, checks every table's
+  SHA-256 and Census release, and only then moves them into `data/markers/census/<release>/` (other files
+  there are kept). Anything wrong: nothing changes and the build stops with the reason.
+- Doesn't install the release's `cl-basic.obo` yet (see "To decide" above).
 - No Dockerfile edit: the `for s in scripts/download_*.py` loop picks it up.
 - **Merge it only after step 4**, or every Docker build fails until the release is published.
 
-- [ ] script written, tested locally, merged
+- [x] script written and tested locally (2026-12-16: `tests/test_download_census_tables.py`; a real run installed all 57)
+- [ ] merged
 
 ### Step 6: deploy
 

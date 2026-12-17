@@ -5,13 +5,15 @@ Two questions, two tests:
 
 1. **Did the share of a group of cells change?** (composition). Each sample's share of each group,
    logit-transformed with a pseudo-count of 0.5 (as in propeller, Phipson et al. 2022, Bioinformatics),
-   then a t-test per group between the conditions: paired when the same subject (e.g. donor) has a
-   sample in each condition. Unlike propeller, an ordinary t-test is used (not limma's moderated
-   one), so it is slightly more conservative with few samples. p-values are BH-adjusted across groups.
+   then a linear model per group with the condition as the tested effect, plus the pairing (e.g.
+   donor) and an "Adjust for" column (e.g. batch) when chosen. As in propeller, the condition effect
+   is tested with limma's robust empirical Bayes moderated t-statistic (`moderated_t`, Smyth 2004;
+   Phipson et al. 2016), which borrows strength across groups; `composition_test(moderated=False)`
+   gives the ordinary t-test. p-values are BH-adjusted across groups.
 2. **Did a group's genes change?** (pseudobulk differential expression). For each group, the raw
    counts of its cells are summed per sample (one "pseudobulk" profile per sample), then tested with
    PyDESeq2 (Muzellec et al. 2023, the Python version of DESeq2, Love et al. 2014), design
-   `~ pair + condition` when paired, else `~ condition`. Comparing samples instead of cells is the
+   `~ pair + covariate + condition` (pair and covariate only when chosen). Comparing samples instead of cells is the
    current best practice (Squair et al. 2021; Heumos et al. 2023): cells from one sample aren't
    independent, so cell-level tests give misleadingly small p-values.
 
